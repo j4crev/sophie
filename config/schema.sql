@@ -59,7 +59,9 @@ CREATE TABLE IF NOT EXISTS lessons (
     helpful_count INT NOT NULL,
     harmful_count INT NOT NULL,
     created_at INT NOT NULL,
-    updated_at INT NOT NULL
+    updated_at INT NOT NULL,
+    recall_count INT NOT NULL DEFAULT 0,
+    last_recalled_at INT NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_lessons_repo_status

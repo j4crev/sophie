@@ -5,13 +5,15 @@ use bebox_runtime::BeboxEngine;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::harvest::truncate_chars;
 use crate::types::{
-    CodifyRequest, CodifyResponse, ConflictHint, FeedbackRequest, FeedbackResponse,
+    CodifyRequest, CodifyResponse, ConflictHint, EventScent, FeedbackRequest, FeedbackResponse,
     HarvestBatchRequest, HarvestBatchResponse, LearnRequest, LearnResponse, LessonView,
-    PendingRequest, PendingResponse, RawEventView, RecallRequest, RecallResponse, StatusRequest,
-    StatusResponse, SupersedeRequest, SupersedeResponse, WatermarkGetRequest, WatermarkResponse,
+    PendingRequest, PendingResponse, RawEventView, RecallRequest, RecallResponse, SearchRequest,
+    SearchResponse, SqlQueryRequest, SqlQueryResponse, StatusRequest, StatusResponse,
+    SupersedeRequest, SupersedeResponse, WatermarkGetRequest, WatermarkResponse,
     WatermarkSetRequest, authority, build_search_text, deterministic_id, path_match_score,
-    sanitize_fts_query,
+    sanitize_fts_query, validate_readonly_sql,
 };
 
 pub fn register_all(engine: &BeboxEngine) {
@@ -19,6 +21,8 @@ pub fn register_all(engine: &BeboxEngine) {
     engine.native.register("handlers/sophie.rs#set_watermark", set_watermark);
     engine.native.register("handlers/sophie.rs#ingest_harvest", ingest_harvest);
     engine.native.register("handlers/sophie.rs#recall", recall);
+    engine.native.register("handlers/sophie.rs#search", search);
+    engine.native.register("handlers/sophie.rs#sql_query", sql_query);
     engine.native.register("handlers/sophie.rs#pending", pending);
     engine.native.register("handlers/sophie.rs#learn", learn);
     engine.native.register("handlers/sophie.rs#codify", codify);
@@ -123,6 +127,8 @@ fn row_to_lesson(row: &Value) -> LessonView {
         harmful_count: col_i64(row, "harmful_count"),
         created_at: col_i64(row, "created_at"),
         updated_at: col_i64(row, "updated_at"),
+        recall_count: col_i64(row, "recall_count"),
+        last_recalled_at: col_i64(row, "last_recalled_at"),
         score: col_f64(row, "score"),
     }
 }
@@ -214,6 +220,10 @@ pub fn ingest_harvest(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerRespon
 
         let search_text = build_search_text(&ev.title, &ev.body, &ev.paths);
         let paths_val = json!(ev.paths);
+        let initial_status = match ev.initial_status.as_deref() {
+            Some("archived") => "archived",
+            _ => "pending",
+        };
 
         if let Err(e) = host.sql_exec(
             "INSERT INTO raw_events (
@@ -221,7 +231,7 @@ pub fn ingest_harvest(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerRespon
                 title, body, search_text, branch, durable_ref,
                 paths, status, occurred_at, ingested_at
              )
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pending', $12, $13)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
              ON CONFLICT (id) DO UPDATE SET
                 title = excluded.title,
                 body = excluded.body,
@@ -243,6 +253,7 @@ pub fn ingest_harvest(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerRespon
                 Value::String(ev.branch.clone()),
                 Value::String(ev.durable_ref.clone()),
                 paths_val,
+                Value::String(initial_status.to_string()),
                 json!(ev.occurred_at),
                 json!(now),
             ],
@@ -306,6 +317,7 @@ pub fn recall(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
             "SELECT id, scope, repo_id, kind, authority, title, body, paths, durable_ref,
                     status, superseded_by, codified_kind, codified_path, codified_commit,
                     helpful_count, harmful_count, created_at, updated_at,
+                    recall_count, last_recalled_at,
                     BM25(search_text, $1) AS score
              FROM lessons
              WHERE search_text MATCH $1
@@ -328,7 +340,8 @@ pub fn recall(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
         && let Ok(val) = host.sql_query(
             "SELECT id, scope, repo_id, kind, authority, title, body, paths, durable_ref,
                     status, superseded_by, codified_kind, codified_path, codified_commit,
-                    helpful_count, harmful_count, created_at, updated_at
+                    helpful_count, harmful_count, created_at, updated_at,
+                    recall_count, last_recalled_at
              FROM lessons
              WHERE repo_id = $1
              LIMIT 200",
@@ -347,13 +360,15 @@ pub fn recall(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
         let sql = if input.repo.as_deref().unwrap_or("").is_empty() {
             "SELECT id, scope, repo_id, kind, authority, title, body, paths, durable_ref,
                     status, superseded_by, codified_kind, codified_path, codified_commit,
-                    helpful_count, harmful_count, created_at, updated_at
+                    helpful_count, harmful_count, created_at, updated_at,
+                    recall_count, last_recalled_at
              FROM lessons
              LIMIT 200"
         } else {
             "SELECT id, scope, repo_id, kind, authority, title, body, paths, durable_ref,
                     status, superseded_by, codified_kind, codified_path, codified_commit,
-                    helpful_count, harmful_count, created_at, updated_at
+                    helpful_count, harmful_count, created_at, updated_at,
+                    recall_count, last_recalled_at
              FROM lessons
              WHERE scope = 'global'
              LIMIT 200"
@@ -412,6 +427,7 @@ pub fn recall(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
         let net_votes = (l.helpful_count - l.harmful_count * 2).clamp(-10, 20) as f64 * 0.5;
         let codified_bonus = if l.status == "codified" { 0.75 } else { 0.0 };
         let dead_end_bonus = if l.kind == "dead_end" { 0.4 } else { 0.0 };
+        let hotness_bonus = (l.recall_count.max(0) as f64).ln_1p() * 0.4;
 
         // Lightweight substring fallback when query had tokens BM25 didn't score.
         let query_fallback = if bm25_bonus == 0.0 {
@@ -436,7 +452,8 @@ pub fn recall(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
             + authority_bonus
             + net_votes
             + codified_bonus
-            + dead_end_bonus;
+            + dead_end_bonus
+            + hotness_bonus;
     }
 
     // If a query was supplied, drop rows with zero textual relevance AND zero path relevance.
@@ -458,11 +475,266 @@ pub fn recall(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
     let total_matched = filtered.len();
     filtered.truncate(limit);
 
+    // Update L0 hot-cache access counters for returned lessons.
+    let now = host.now_ms() as i64;
+    for l in &mut filtered {
+        if host
+            .sql_exec(
+                "UPDATE lessons
+                 SET recall_count = recall_count + 1, last_recalled_at = $2
+                 WHERE id = $1",
+                &[Value::String(l.id.clone()), json!(now)],
+            )
+            .is_ok()
+        {
+            l.recall_count += 1;
+            l.last_recalled_at = now;
+        }
+    }
+
+    // L1 high-scent pointers into the L2 lossless raw_events log (one hop to drill down).
+    let scent_limit = input.scent_limit.min(25);
+    let related_events = if scent_limit > 0
+        && (sanitized_query.is_some() || !input.paths.is_empty())
+    {
+        search_raw_events_internal(
+            host,
+            sanitized_query.as_deref(),
+            input.repo.as_deref(),
+            None,
+            &input.paths,
+            false,
+            scent_limit,
+        )
+        .0
+        .into_iter()
+        .map(|(ev, score)| EventScent {
+            id: ev.id,
+            repo_id: ev.repo_id,
+            source_kind: ev.source_kind,
+            authority: ev.authority,
+            authority_label: ev.authority_label,
+            title: ev.title,
+            snippet: truncate_chars(ev.body.lines().next().unwrap_or(&ev.body).trim(), 200),
+            paths: ev.paths,
+            durable_ref: ev.durable_ref,
+            status: ev.status,
+            occurred_at: ev.occurred_at,
+            score,
+        })
+        .collect()
+    } else {
+        Vec::new()
+    };
+
     HandlerResponse::json(
         200,
         json!(RecallResponse {
             lessons: filtered,
             total_matched,
+            related_events,
+        }),
+    )
+}
+
+/// Shared L2 raw_events search helper (BM25 + path/repo/source filters across pending, processed, and archived events).
+fn search_raw_events_internal(
+    host: &dyn BoxHost,
+    sanitized_query: Option<&str>,
+    repo: Option<&str>,
+    source_kind: Option<&str>,
+    target_paths: &[String],
+    include_dismissed: bool,
+    limit: usize,
+) -> (Vec<(RawEventView, f64)>, usize) {
+    let mut candidates: Vec<(RawEventView, f64)> = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(q) = sanitized_query
+        && !q.is_empty()
+        && let Ok(val) = host.sql_query(
+            "SELECT id, repo_id, source_kind, authority, signal_kind, title, body,
+                    branch, durable_ref, paths, status, occurred_at,
+                    BM25(search_text, $1) AS score
+             FROM raw_events
+             WHERE search_text MATCH $1
+             ORDER BY score DESC
+             LIMIT 150",
+            &[Value::String(q.to_string())],
+        )
+    {
+        for row in rows_from(&val) {
+            let ev = row_to_raw_event(row);
+            let s = col_f64(row, "score");
+            if seen.insert(ev.id.clone()) {
+                candidates.push((ev, s));
+            }
+        }
+    }
+
+    // Also pull recent repo-scoped (or global) events so path-only or empty-query searches work.
+    if candidates.len() < limit || sanitized_query.is_none() || !target_paths.is_empty() {
+        let res = match repo {
+            Some(r) if !r.is_empty() => host.sql_query(
+                "SELECT id, repo_id, source_kind, authority, signal_kind, title, body,
+                        branch, durable_ref, paths, status, occurred_at
+                 FROM raw_events
+                 WHERE repo_id = $1
+                 ORDER BY occurred_at DESC
+                 LIMIT 200",
+                &[Value::String(r.to_string())],
+            ),
+            _ => host.sql_query(
+                "SELECT id, repo_id, source_kind, authority, signal_kind, title, body,
+                        branch, durable_ref, paths, status, occurred_at
+                 FROM raw_events
+                 ORDER BY occurred_at DESC
+                 LIMIT 200",
+                &[],
+            ),
+        };
+        if let Ok(val) = res {
+            for row in rows_from(&val) {
+                let ev = row_to_raw_event(row);
+                if seen.insert(ev.id.clone()) {
+                    candidates.push((ev, 0.0));
+                }
+            }
+        }
+    }
+
+    let mut scored: Vec<(RawEventView, f64)> = candidates
+        .into_iter()
+        .filter(|(ev, _)| {
+            if !include_dismissed && ev.status == "dismissed" {
+                return false;
+            }
+            if let Some(r) = repo
+                && !r.is_empty()
+                && ev.repo_id != r
+            {
+                return false;
+            }
+            if let Some(sk) = source_kind
+                && !sk.is_empty()
+                && ev.source_kind != sk
+            {
+                return false;
+            }
+            true
+        })
+        .map(|(ev, bm25)| {
+            let bm25_bonus = bm25 * 4.0;
+            let path_bonus = path_match_score(&ev.paths, target_paths);
+            let auth_bonus = match ev.authority {
+                1 => 2.5,
+                2 => 1.5,
+                3 => 0.8,
+                _ => 0.5,
+            };
+            let query_fallback = if bm25_bonus == 0.0 {
+                if let Some(q) = sanitized_query {
+                    let hay = format!("{} {}", ev.title, ev.body).to_ascii_lowercase();
+                    let hits = q
+                        .split_whitespace()
+                        .filter(|tok| hay.contains(&tok.to_ascii_lowercase()))
+                        .count();
+                    hits as f64 * 1.5
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let total = bm25_bonus + query_fallback + path_bonus + auth_bonus;
+            (ev, total)
+        })
+        .collect();
+
+    // If a query or paths filter was provided, drop totally unrelated rows.
+    if sanitized_query.is_some() || !target_paths.is_empty() {
+        scored.retain(|(ev, score)| {
+            let base_auth = match ev.authority {
+                1 => 2.5,
+                2 => 1.5,
+                3 => 0.8,
+                _ => 0.5,
+            };
+            *score > base_auth + 0.01
+        });
+    }
+
+    scored.sort_by(|(a, sa), (b, sb)| {
+        sb.partial_cmp(sa)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.authority.cmp(&b.authority))
+            .then_with(|| b.occurred_at.cmp(&a.occurred_at))
+    });
+
+    let total_matched = scored.len();
+    scored.truncate(limit);
+    (scored, total_matched)
+}
+
+pub fn search(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
+    let input: SearchRequest = match parse_body(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let limit = input.limit.clamp(1, 100);
+    let sanitized_query = input
+        .query
+        .as_deref()
+        .map(sanitize_fts_query)
+        .filter(|q| !q.is_empty());
+
+    let (scored, total_matched) = search_raw_events_internal(
+        host,
+        sanitized_query.as_deref(),
+        input.repo.as_deref(),
+        input.source_kind.as_deref(),
+        &input.paths,
+        input.include_dismissed,
+        limit,
+    );
+
+    let events: Vec<RawEventView> = scored.into_iter().map(|(ev, _)| ev).collect();
+    HandlerResponse::json(
+        200,
+        json!(SearchResponse {
+            events,
+            total_matched,
+        }),
+    )
+}
+
+pub fn sql_query(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
+    let input: SqlQueryRequest = match parse_body(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let clean_sql = match validate_readonly_sql(&input.sql) {
+        Ok(s) => s,
+        Err(msg) => return err_400(msg),
+    };
+    let max_rows = input.max_rows.clamp(1, 500);
+
+    let val = match host.sql_query(&clean_sql, &[]) {
+        Ok(v) => v,
+        Err(e) => return err_400(format!("SQL error: {e}")),
+    };
+
+    let all_rows = rows_from(&val);
+    let truncated = all_rows.len() > max_rows;
+    let rows: Vec<Value> = all_rows.iter().take(max_rows).cloned().collect();
+    let row_count = rows.len();
+
+    HandlerResponse::json(
+        200,
+        json!(SqlQueryResponse {
+            rows,
+            row_count,
+            truncated,
         }),
     )
 }
@@ -683,7 +955,8 @@ pub fn learn(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
     let fetched = match host.sql_query(
         "SELECT id, scope, repo_id, kind, authority, title, body, paths, durable_ref,
                 status, superseded_by, codified_kind, codified_path, codified_commit,
-                helpful_count, harmful_count, created_at, updated_at
+                helpful_count, harmful_count, created_at, updated_at,
+                recall_count, last_recalled_at
          FROM lessons WHERE id = $1 LIMIT 1",
         &[Value::String(id)],
     ) {
@@ -744,7 +1017,8 @@ pub fn codify(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
     let fetched = match host.sql_query(
         "SELECT id, scope, repo_id, kind, authority, title, body, paths, durable_ref,
                 status, superseded_by, codified_kind, codified_path, codified_commit,
-                helpful_count, harmful_count, created_at, updated_at
+                helpful_count, harmful_count, created_at, updated_at,
+                recall_count, last_recalled_at
          FROM lessons WHERE id = $1 LIMIT 1",
         &[Value::String(input.lesson_id)],
     ) {

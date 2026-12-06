@@ -174,6 +174,7 @@ pub fn harvest_github_prs(
                 durable_ref: pr.url.clone(),
                 paths: paths.clone(),
                 occurred_at: pr_ts,
+                initial_status: None,
             });
         }
 
@@ -205,6 +206,7 @@ pub fn harvest_github_prs(
                 durable_ref: pr.url.clone(),
                 paths: paths.clone(),
                 occurred_at: parse_iso_ms(&rev.submitted_at).max(pr_ts),
+                initial_status: None,
             });
         }
 
@@ -238,6 +240,7 @@ pub fn harvest_github_prs(
                 durable_ref: href,
                 paths: paths.clone(),
                 occurred_at: parse_iso_ms(&cm.created_at).max(pr_ts),
+                initial_status: None,
             });
         }
 
@@ -290,6 +293,7 @@ pub fn harvest_github_prs(
                     },
                     paths: ic_paths,
                     occurred_at: parse_iso_ms(&ic.created_at).max(pr_ts),
+                    initial_status: None,
                 });
             }
         }

@@ -10,8 +10,9 @@ use sophie::server::{self, DEFAULT_LISTEN, default_data_dir};
 use sophie::types::{
     CodifyRequest, CodifyResponse, FeedbackRequest, FeedbackResponse, HarvestBatchRequest,
     HarvestBatchResponse, LearnRequest, LearnResponse, PendingRequest, PendingResponse,
-    RecallRequest, RecallResponse, StatusRequest, StatusResponse, SupersedeRequest,
-    SupersedeResponse, WatermarkGetRequest, WatermarkResponse, authority,
+    RecallRequest, RecallResponse, SearchRequest, SearchResponse, SqlQueryRequest,
+    SqlQueryResponse, StatusRequest, StatusResponse, SupersedeRequest, SupersedeResponse,
+    WatermarkGetRequest, WatermarkResponse, authority,
 };
 
 #[derive(Parser)]
@@ -71,7 +72,7 @@ enum Commands {
         json: bool,
     },
 
-    /// Retrieve relevant active/codified lessons and dead-ends before editing.
+    /// Retrieve L0 lessons/dead-ends plus L1 raw-event scent pointers before editing.
     Recall {
         /// Optional keyword search query (BM25).
         query: Option<String>,
@@ -90,9 +91,51 @@ enum Commands {
         /// Exclude already-codified lessons.
         #[arg(long)]
         no_codified: bool,
-        /// Maximum number of lessons to return.
+        /// Maximum number of L0 lessons to return.
         #[arg(long, default_value_t = 15)]
         limit: usize,
+        /// Maximum number of L1 raw-event scent pointers to return (0 disables).
+        #[arg(long, default_value_t = 5)]
+        scent_limit: usize,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Search the L2 lossless raw_events log (PRs, commits, and all T3 session messages) via BM25.
+    Search {
+        /// Keyword search query (BM25).
+        query: Option<String>,
+        /// Repository path or canonical repo ID. Defaults to current directory unless `--all`.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Search across all repositories.
+        #[arg(long)]
+        all: bool,
+        /// Filter by source kind (`pr_description`, `pr_review`, `git_commit`, `session_steer`, `session_message`).
+        #[arg(long)]
+        source: Option<String>,
+        /// File paths to boost/filter matching events (repeatable).
+        #[arg(long = "path", short = 'p')]
+        paths: Vec<String>,
+        /// Include dismissed events.
+        #[arg(long)]
+        include_dismissed: bool,
+        /// Maximum events to return.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Run a strictly read-only SQL query (SELECT / WITH / EXPLAIN) over sophie's rodedb store.
+    Sql {
+        /// Read-only SQL statement (supports rodedb FULLTEXT `WHERE search_text MATCH '...'`).
+        sql: String,
+        /// Maximum rows to return (cap 500).
+        #[arg(long, default_value_t = 100)]
+        max_rows: usize,
         /// Print machine-readable JSON output.
         #[arg(long)]
         json: bool,
@@ -269,6 +312,7 @@ async fn run(
             no_global,
             no_codified,
             limit,
+            scent_limit,
             json,
         } => {
             let client = SophieClient::new(url, data_dir, autostart);
@@ -287,6 +331,7 @@ async fn run(
                         include_global: !no_global,
                         include_codified: !no_codified,
                         limit,
+                        scent_limit,
                     },
                 )
                 .await?;
@@ -294,6 +339,65 @@ async fn run(
                 println!("{}", serde_json::to_string_pretty(&resp).unwrap());
             } else {
                 print_recall(&resp);
+            }
+            Ok(())
+        }
+        Commands::Search {
+            query,
+            repo,
+            all,
+            source,
+            paths,
+            include_dismissed,
+            limit,
+            json,
+        } => {
+            let client = SophieClient::new(url, data_dir, autostart);
+            let repo_id = if all {
+                None
+            } else {
+                resolve_repo_arg(repo.as_deref())
+            };
+            let resp: SearchResponse = client
+                .post_json(
+                    "/v1/search",
+                    &SearchRequest {
+                        query,
+                        repo: repo_id,
+                        source_kind: source,
+                        paths,
+                        include_dismissed,
+                        limit,
+                    },
+                )
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            } else {
+                print_search(&resp);
+            }
+            Ok(())
+        }
+        Commands::Sql {
+            sql,
+            max_rows,
+            json,
+        } => {
+            let client = SophieClient::new(url, data_dir, autostart);
+            let resp: SqlQueryResponse = client
+                .post_json("/v1/sql", &SqlQueryRequest { sql, max_rows })
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            } else {
+                println!(
+                    "Rows: {}{}",
+                    resp.row_count,
+                    if resp.truncated { " (truncated)" } else { "" }
+                );
+                for row in &resp.rows {
+                    println!("{}", serde_json::to_string(row).unwrap());
+                }
             }
             Ok(())
         }
@@ -632,38 +736,105 @@ fn resolve_repo_arg(arg: Option<&str>) -> Option<String> {
 
 fn print_recall(resp: &RecallResponse) {
     if resp.lessons.is_empty() {
-        println!("No matching lessons found.");
+        println!("No matching L0 lessons found.");
+    } else {
+        println!(
+            "Recalled {} of {} matching L0 lessons:\n",
+            resp.lessons.len(),
+            resp.total_matched
+        );
+        for l in &resp.lessons {
+            let badge = if l.status == "codified" {
+                format!("CODIFIED:{}:{}", l.codified_kind, l.codified_path)
+            } else {
+                l.status.to_uppercase()
+            };
+            let scope_tag = if l.scope == "global" {
+                "global".to_string()
+            } else {
+                l.repo_id.clone()
+            };
+            println!(
+                "- [{}] {} ({} | {} | auth:{} | +{} -{} | recalls:{})",
+                l.id,
+                l.title,
+                scope_tag,
+                l.kind,
+                l.authority_label,
+                l.helpful_count,
+                l.harmful_count,
+                l.recall_count
+            );
+            println!("  status: {badge}");
+            if !l.paths.is_empty() {
+                println!("  paths:  {}", l.paths.join(", "));
+            }
+            if !l.durable_ref.is_empty() {
+                println!("  ref:    {}", l.durable_ref);
+            }
+            for line in l.body.lines() {
+                println!("  {line}");
+            }
+            println!();
+        }
+    }
+
+    if !resp.related_events.is_empty() {
+        println!(
+            "Related L1 raw-event scent ({} — drill down with `sophie search` or `sophie sql`):\n",
+            resp.related_events.len()
+        );
+        for ev in &resp.related_events {
+            println!(
+                "- [{}] ({} | A{} {} | {}) {}",
+                ev.id, ev.repo_id, ev.authority, ev.authority_label, ev.source_kind, ev.title
+            );
+            if !ev.paths.is_empty() {
+                println!("  paths:   {}", ev.paths.join(", "));
+            }
+            if !ev.durable_ref.is_empty() {
+                println!("  ref:     {}", ev.durable_ref);
+            }
+            if !ev.snippet.is_empty() {
+                println!("  snippet: {}", ev.snippet);
+            }
+        }
+        println!();
+    }
+}
+
+fn print_search(resp: &SearchResponse) {
+    if resp.events.is_empty() {
+        println!("No matching raw events found.");
         return;
     }
     println!(
-        "Recalled {} of {} matching lessons:\n",
-        resp.lessons.len(),
+        "Found {} of {} matching L2 events:\n",
+        resp.events.len(),
         resp.total_matched
     );
-    for l in &resp.lessons {
-        let badge = if l.status == "codified" {
-            format!("CODIFIED:{}:{}", l.codified_kind, l.codified_path)
-        } else {
-            l.status.to_uppercase()
-        };
-        let scope_tag = if l.scope == "global" {
-            "global".to_string()
-        } else {
-            l.repo_id.clone()
-        };
+    for ev in &resp.events {
         println!(
-            "- [{}] {} ({} | {} | auth:{} | +{} -{})",
-            l.id, l.title, scope_tag, l.kind, l.authority_label, l.helpful_count, l.harmful_count
+            "- [{}] ({} | A{} {} | {} | {}) {}",
+            ev.id,
+            ev.repo_id,
+            ev.authority,
+            authority::label(ev.authority),
+            ev.source_kind,
+            ev.status,
+            ev.title
         );
-        println!("  status: {badge}");
-        if !l.paths.is_empty() {
-            println!("  paths:  {}", l.paths.join(", "));
+        if !ev.branch.is_empty() {
+            println!("  branch: {}", ev.branch);
         }
-        if !l.durable_ref.is_empty() {
-            println!("  ref:    {}", l.durable_ref);
+        if !ev.paths.is_empty() {
+            println!("  paths:  {}", ev.paths.join(", "));
         }
-        for line in l.body.lines() {
-            println!("  {line}");
+        if !ev.durable_ref.is_empty() {
+            println!("  ref:    {}", ev.durable_ref);
+        }
+        for line in ev.body.lines().take(6) {
+            println!("  > {line}");
         }
         println!();
     }

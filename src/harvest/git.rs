@@ -122,6 +122,7 @@ pub fn harvest_git(
             durable_ref: sha.to_string(),
             paths,
             occurred_at: ts_sec * 1000,
+            initial_status: None,
         });
     }
 

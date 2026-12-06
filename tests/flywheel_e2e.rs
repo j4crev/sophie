@@ -12,8 +12,9 @@ use sophie::server::run_server;
 use sophie::types::{
     CodifyRequest, CodifyResponse, FeedbackRequest, FeedbackResponse, HarvestBatchRequest,
     HarvestBatchResponse, LearnRequest, LearnResponse, PendingRequest, PendingResponse,
-    RawEventInput, RecallRequest, RecallResponse, RepoMeta, StatusRequest, StatusResponse,
-    WatermarkGetRequest, WatermarkResponse, WatermarkSetRequest, authority,
+    RawEventInput, RecallRequest, RecallResponse, RepoMeta, SearchRequest, SearchResponse,
+    SqlQueryRequest, SqlQueryResponse, StatusRequest, StatusResponse, WatermarkGetRequest,
+    WatermarkResponse, WatermarkSetRequest, authority,
 };
 
 fn free_local_addr() -> String {
@@ -79,6 +80,22 @@ async fn end_to_end_flywheel_and_mcp() {
                         durable_ref: String::new(),
                         paths: vec!["src/cache.rs".to_string()],
                         occurred_at: 1_700_000_001_000,
+                        initial_status: None,
+                    },
+                    RawEventInput {
+                        id: "t3_archived_msg_1".to_string(),
+                        repo_id: "j4crev/rodedb".to_string(),
+                        source_kind: "session_message".to_string(),
+                        authority: authority::SESSION_STEER,
+                        signal_kind: "message".to_string(),
+                        title: "Session: passing remark about SIEVE cache eviction".to_string(),
+                        body: "Remember we tuned SIEVE eviction threshold for bluebottle workloads."
+                            .to_string(),
+                        branch: "feat/cache-opt".to_string(),
+                        durable_ref: String::new(),
+                        paths: vec!["src/cache.rs".to_string()],
+                        occurred_at: 1_700_000_001_500,
+                        initial_status: Some("archived".to_string()),
                     },
                     RawEventInput {
                         id: "git_chore_1".to_string(),
@@ -92,6 +109,7 @@ async fn end_to_end_flywheel_and_mcp() {
                         durable_ref: "abc123".to_string(),
                         paths: vec!["src/lib.rs".to_string()],
                         occurred_at: 1_700_000_002_000,
+                        initial_status: None,
                     },
                     RawEventInput {
                         id: "pr_final_1".to_string(),
@@ -106,6 +124,7 @@ async fn end_to_end_flywheel_and_mcp() {
                         durable_ref: "https://github.com/j4crev/rodedb/pull/12".to_string(),
                         paths: vec!["src/cache.rs".to_string()],
                         occurred_at: 1_700_000_003_000,
+                        initial_status: None,
                     },
                 ],
                 watermarks: vec![WatermarkSetRequest {
@@ -117,7 +136,7 @@ async fn end_to_end_flywheel_and_mcp() {
         .await
         .expect("harvest succeeds");
 
-    assert_eq!(harvest_resp.inserted, 3);
+    assert_eq!(harvest_resp.inserted, 4);
     assert_eq!(harvest_resp.watermarks_saved, 1);
 
     // Verify watermark round-trip.
@@ -246,7 +265,8 @@ async fn end_to_end_flywheel_and_mcp() {
         .expect("feedback succeeds");
     assert!(fb.lesson_updated);
 
-    // 5. Recall with BM25 + path glob should return winning lesson first and NEVER return superseded lesson.
+    // 5. Recall with BM25 + path glob should return winning lesson first, increment recall_count,
+    //    return L1 scent pointers into raw_events, and NEVER return superseded lesson.
     let recalled: RecallResponse = client
         .post_json(
             "/v1/recall",
@@ -257,6 +277,7 @@ async fn end_to_end_flywheel_and_mcp() {
                 include_global: true,
                 include_codified: true,
                 limit: 10,
+                scent_limit: 5,
             },
         )
         .await
@@ -270,6 +291,56 @@ async fn end_to_end_flywheel_and_mcp() {
     );
     assert_eq!(recalled.lessons[0].id, winning_lesson.lesson.id);
     assert_eq!(recalled.lessons[0].helpful_count, 1);
+    assert_eq!(recalled.lessons[0].recall_count, 1);
+    assert!(
+        !recalled.related_events.is_empty(),
+        "expected L1 high-scent pointers in recall response"
+    );
+
+    // 5b. L2 lossless search & read-only SQL over ALL raw_events (including archived non-steer messages!).
+    let l2_search: SearchResponse = client
+        .post_json(
+            "/v1/search",
+            &SearchRequest {
+                query: Some("bluebottle SIEVE".to_string()),
+                repo: Some("j4crev/rodedb".to_string()),
+                source_kind: None,
+                paths: vec![],
+                include_dismissed: false,
+                limit: 10,
+            },
+        )
+        .await
+        .expect("L2 search succeeds");
+    assert!(
+        l2_search.events.iter().any(|e| e.id == "t3_archived_msg_1"),
+        "archived non-steer L2 message must be findable via /v1/search"
+    );
+
+    let l2_sql: SqlQueryResponse = client
+        .post_json(
+            "/v1/sql",
+            &SqlQueryRequest {
+                sql: "SELECT id, status FROM raw_events WHERE search_text MATCH 'bluebottle' LIMIT 5".to_string(),
+                max_rows: 10,
+            },
+        )
+        .await
+        .expect("L2 read-only SQL succeeds");
+    assert_eq!(l2_sql.row_count, 1);
+    assert_eq!(l2_sql.rows[0]["id"], Value::String("t3_archived_msg_1".to_string()));
+    assert_eq!(l2_sql.rows[0]["status"], Value::String("archived".to_string()));
+
+    let sql_write_err: Result<SqlQueryResponse, String> = client
+        .post_json(
+            "/v1/sql",
+            &SqlQueryRequest {
+                sql: "DELETE FROM raw_events".to_string(),
+                max_rows: 10,
+            },
+        )
+        .await;
+    assert!(sql_write_err.is_err(), "write SQL must be rejected on /v1/sql");
 
     // 6. Status metrics.
     let st: StatusResponse = client
@@ -281,8 +352,8 @@ async fn end_to_end_flywheel_and_mcp() {
         )
         .await
         .expect("status succeeds");
-    assert_eq!(st.raw_events_total, 3);
-    assert_eq!(st.raw_events_pending, 1); // only git_chore_1 left pending
+    assert_eq!(st.raw_events_total, 4);
+    assert_eq!(st.raw_events_pending, 1); // only git_chore_1 left pending (t3_archived_msg_1 is archived)
     assert_eq!(st.lessons_codified, 1);
     assert_eq!(st.lessons_superseded, 1);
 
@@ -377,13 +448,15 @@ async fn end_to_end_flywheel_and_mcp() {
         Value::String(winning_lesson.lesson.id.clone())
     );
 
-    // 8. MCP-native Ephemeral CoW Branches (bebox v0.7.0): branch_create -> batched branch_call -> branch_diff -> branch_rm
+    // 8. MCP-native Ephemeral CoW Branches (bebox v0.7.0) + L2 search/sql MCP tools
     assert!(
-        tools.iter().any(|t| t["name"] == "branch_create")
+        tools.iter().any(|t| t["name"] == "sophie_search")
+            && tools.iter().any(|t| t["name"] == "sophie_sql")
+            && tools.iter().any(|t| t["name"] == "branch_create")
             && tools.iter().any(|t| t["name"] == "branch_call")
             && tools.iter().any(|t| t["name"] == "branch_diff")
             && tools.iter().any(|t| t["name"] == "branch_rm"),
-        "expected MCP branch tools to be advertised on /mcp"
+        "expected sophie_search, sophie_sql, and MCP branch tools to be advertised on /mcp"
     );
 
     let mcp_call = |id: u64, tool: &str, arguments: Value| {
@@ -524,6 +597,7 @@ async fn end_to_end_flywheel_and_mcp() {
                 include_global: false,
                 include_codified: true,
                 limit: 10,
+                scent_limit: 0,
             },
         )
         .await

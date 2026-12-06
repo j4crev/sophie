@@ -134,24 +134,36 @@ pub fn harvest_t3_sessions(
             continue;
         }
 
-        // Deterministic steer/decision filter (zero LLM in the binary).
-        let Some(signal_kind) = detect_steer_signal(&cleaned) else {
+        // Skip automated T3 Code wakeup/status notifications completely.
+        if is_automated_harness_message(&cleaned) {
             continue;
+        }
+
+        // Bitter Lesson L2: store ALL substantive human messages losslessly.
+        // Use steer heuristics only to decide whether the item surfaces in `pending`
+        // for retro triage or goes straight to `archived` for query-time BM25/SQL search.
+        let (source_kind, signal_kind, initial_status) = match detect_steer_signal(&cleaned) {
+            Some(sig) => ("session_steer", sig, Some("pending".to_string())),
+            None => ("session_message", "message", Some("archived".to_string())),
         };
 
         let paths = extract_mentioned_paths(&cleaned, Path::new(&repo.root_path));
         let content_excerpt = truncate_chars(&cleaned, 2000);
         let title_prefix = if thread_title.trim().is_empty() {
-            "Session steer".to_string()
+            format!("Session: {}", first_line(&cleaned))
         } else {
-            format!("Session ({}): {}", truncate_chars(thread_title.trim(), 50), first_line(&cleaned))
+            format!(
+                "Session ({}): {}",
+                truncate_chars(thread_title.trim(), 50),
+                first_line(&cleaned)
+            )
         };
 
         events.push(RawEventInput {
             // Deterministic hash of repo + timestamp + excerpt (no dependence on ephemeral T3 thread_id).
             id: deterministic_id("t3", &[&repo.id, &created_at, &content_excerpt]),
             repo_id: repo.id.clone(),
-            source_kind: "session_steer".to_string(),
+            source_kind: source_kind.to_string(),
             authority: authority::SESSION_STEER,
             signal_kind: signal_kind.to_string(),
             title: truncate_chars(&title_prefix, 180),
@@ -160,6 +172,7 @@ pub fn harvest_t3_sessions(
             durable_ref: String::new(),
             paths,
             occurred_at: parse_iso_ms(&created_at),
+            initial_status,
         });
 
         if events.len() >= limit {

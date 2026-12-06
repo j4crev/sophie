@@ -153,6 +153,142 @@ pub fn path_match_score(lesson_paths: &[String], target_paths: &[String]) -> f64
     best
 }
 
+/// Validates that a user/agent-supplied SQL string is a single strictly read-only
+/// statement (`SELECT`, `WITH`, or `EXPLAIN`) containing no mutating/DDL keywords
+/// or chained statements outside string literals and comments.
+pub fn validate_readonly_sql(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("SQL query must not be empty".to_string());
+    }
+
+    // Tokenize outside single-quoted literals and `--` / `/* ... */` comments.
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut tokens: Vec<String> = Vec::new();
+    let mut saw_semicolon = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Whitespace
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Line comment `-- ...`
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment `/* ... */`
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("unterminated block comment in SQL query".to_string());
+            }
+            continue;
+        }
+        // Reject any token appearing after a semicolon (multi-statement injection).
+        if saw_semicolon {
+            return Err("multiple SQL statements are not allowed".to_string());
+        }
+        if b == b';' {
+            saw_semicolon = true;
+            i += 1;
+            continue;
+        }
+        // Single-quoted string literal (skip contents, handling `''` escapes)
+        if b == b'\'' {
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if !closed {
+                return Err("unterminated string literal in SQL query".to_string());
+            }
+            continue;
+        }
+        // Double-quoted identifier (skip contents, handling `""` escapes)
+        if b == b'"' {
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if !closed {
+                return Err("unterminated identifier in SQL query".to_string());
+            }
+            continue;
+        }
+        // Identifier / keyword
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(trimmed[start..i].to_ascii_uppercase());
+            continue;
+        }
+        i += 1;
+    }
+
+    let Some(first) = tokens.first() else {
+        return Err("SQL query contains no statement".to_string());
+    };
+    if !matches!(first.as_str(), "SELECT" | "WITH" | "EXPLAIN") {
+        return Err(format!(
+            "only read-only SELECT, WITH, or EXPLAIN queries are permitted (got `{first}`)"
+        ));
+    }
+
+    const FORBIDDEN: &[&str] = &[
+        "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE", "REPLACE", "ATTACH",
+        "DETACH", "PRAGMA", "VACUUM", "REINDEX", "BEGIN", "COMMIT", "ROLLBACK",
+    ];
+    for tok in &tokens {
+        if FORBIDDEN.contains(&tok.as_str()) {
+            return Err(format!(
+                "write/DDL keyword `{tok}` is forbidden in read-only sophie_sql"
+            ));
+        }
+    }
+
+    Ok(trimmed.trim_end_matches(';').trim().to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoMeta {
     pub id: String,
@@ -178,6 +314,9 @@ pub struct RawEventInput {
     #[serde(default)]
     pub paths: Vec<String>,
     pub occurred_at: i64,
+    /// Optional initial status (`pending` default, or `archived` for lossless L2 session messages).
+    #[serde(default)]
+    pub initial_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,7 +371,7 @@ pub struct WatermarkResponse {
     pub cursor: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecallRequest {
     #[serde(default)]
     pub repo: Option<String>,
@@ -246,6 +385,22 @@ pub struct RecallRequest {
     pub include_codified: bool,
     #[serde(default = "default_recall_limit")]
     pub limit: usize,
+    #[serde(default = "default_scent_limit")]
+    pub scent_limit: usize,
+}
+
+impl Default for RecallRequest {
+    fn default() -> Self {
+        Self {
+            repo: None,
+            query: None,
+            paths: Vec::new(),
+            include_global: true,
+            include_codified: true,
+            limit: default_recall_limit(),
+            scent_limit: default_scent_limit(),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -254,6 +409,18 @@ fn default_true() -> bool {
 
 fn default_recall_limit() -> usize {
     15
+}
+
+fn default_scent_limit() -> usize {
+    5
+}
+
+fn default_search_limit() -> usize {
+    20
+}
+
+fn default_sql_max_rows() -> usize {
+    100
 }
 
 fn default_pending_limit() -> usize {
@@ -282,6 +449,28 @@ pub struct LessonView {
     pub created_at: i64,
     pub updated_at: i64,
     #[serde(default)]
+    pub recall_count: i64,
+    #[serde(default)]
+    pub last_recalled_at: i64,
+    #[serde(default)]
+    pub score: f64,
+}
+
+/// Compact L1 high-scent pointer into the L2 lossless `raw_events` log.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventScent {
+    pub id: String,
+    pub repo_id: String,
+    pub source_kind: String,
+    pub authority: i64,
+    pub authority_label: String,
+    pub title: String,
+    pub snippet: String,
+    pub paths: Vec<String>,
+    pub durable_ref: String,
+    pub status: String,
+    pub occurred_at: i64,
+    #[serde(default)]
     pub score: f64,
 }
 
@@ -289,6 +478,44 @@ pub struct LessonView {
 pub struct RecallResponse {
     pub lessons: Vec<LessonView>,
     pub total_matched: usize,
+    #[serde(default)]
+    pub related_events: Vec<EventScent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchRequest {
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub source_kind: Option<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub include_dismissed: bool,
+    #[serde(default = "default_search_limit")]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchResponse {
+    pub events: Vec<RawEventView>,
+    pub total_matched: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SqlQueryRequest {
+    pub sql: String,
+    #[serde(default = "default_sql_max_rows")]
+    pub max_rows: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SqlQueryResponse {
+    pub rows: Vec<serde_json::Value>,
+    pub row_count: usize,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -433,5 +660,23 @@ mod tests {
             sanitize_fts_query("wal.rs: fsync/group-commit! a"),
             "wal rs fsync group-commit"
         );
+    }
+
+    #[test]
+    fn readonly_sql_validator_allows_select_and_blocks_writes() {
+        assert!(validate_readonly_sql("SELECT id, title FROM raw_events LIMIT 5;").is_ok());
+        assert!(
+            validate_readonly_sql(
+                "-- comment\nWITH recent AS (SELECT id FROM raw_events WHERE body LIKE '%DROP TABLE%') SELECT * FROM recent"
+            )
+            .is_ok()
+        );
+        assert!(validate_readonly_sql("EXPLAIN SELECT * FROM lessons").is_ok());
+
+        assert!(validate_readonly_sql("DELETE FROM raw_events").is_err());
+        assert!(validate_readonly_sql("SELECT 1; DROP TABLE lessons").is_err());
+        assert!(validate_readonly_sql("UPDATE lessons SET status = 'dismissed'").is_err());
+        assert!(validate_readonly_sql("INSERT INTO repos VALUES ('a','b','c',0)").is_err());
+        assert!(validate_readonly_sql("WITH x AS (SELECT 1) DELETE FROM lessons").is_err());
     }
 }
