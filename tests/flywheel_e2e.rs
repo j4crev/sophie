@@ -377,6 +377,162 @@ async fn end_to_end_flywheel_and_mcp() {
         Value::String(winning_lesson.lesson.id.clone())
     );
 
+    // 8. MCP-native Ephemeral CoW Branches (bebox v0.7.0): branch_create -> batched branch_call -> branch_diff -> branch_rm
+    assert!(
+        tools.iter().any(|t| t["name"] == "branch_create")
+            && tools.iter().any(|t| t["name"] == "branch_call")
+            && tools.iter().any(|t| t["name"] == "branch_diff")
+            && tools.iter().any(|t| t["name"] == "branch_rm"),
+        "expected MCP branch tools to be advertised on /mcp"
+    );
+
+    let mcp_call = |id: u64, tool: &str, arguments: Value| {
+        let http_client = http_client.clone();
+        let url = format!("{base_url}/mcp");
+        let tool = tool.to_string();
+        async move {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(url)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json")
+                .header("MCP-Protocol-Version", "2026-07-28")
+                .header("Mcp-Method", "tools/call")
+                .header("Mcp-Name", &tool)
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "tools/call",
+                        "params": {
+                            "_meta": {
+                                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                                "io.modelcontextprotocol/clientCapabilities": {},
+                                "io.modelcontextprotocol/clientInfo": { "name": "sophie-test", "version": "0.1.0" }
+                            },
+                            "name": tool,
+                            "arguments": arguments
+                        }
+                    }))
+                    .unwrap(),
+                )))
+                .unwrap();
+            let resp = http_client.request(req).await.expect("mcp tool call");
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                status,
+                200,
+                "mcp `{tool}` failed: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            let parsed: Value = serde_json::from_slice(&bytes).expect("valid mcp json");
+            assert!(
+                parsed["result"]["isError"].is_null() || parsed["result"]["isError"] == false,
+                "mcp `{tool}` returned isError: {parsed}"
+            );
+            parsed["result"]["structuredContent"].clone()
+        }
+    };
+
+    let created = mcp_call(3, "branch_create", json!({ "ttl_secs": 120 })).await;
+    let branch_id = created["branch"]["id"]
+        .as_str()
+        .expect("branch.id")
+        .to_string();
+    let branch_token = created["branch"]["token"]
+        .as_str()
+        .expect("branch.token")
+        .to_string();
+
+    // Run speculative learn + recall inside the CoW branch in a single batched `branch_call`.
+    let batch = mcp_call(
+        4,
+        "branch_call",
+        json!({
+            "branch_id": branch_id,
+            "branch_token": branch_token,
+            "calls": [
+                {
+                    "tool": "sophie_learn",
+                    "arguments": {
+                        "repo": "j4crev/rodedb",
+                        "kind": "pitfall",
+                        "authority": 1,
+                        "title": "Speculative branch-only pitfall",
+                        "body": "Only exists inside the ephemeral CoW branch.",
+                        "paths": ["src/store.rs"]
+                    }
+                },
+                {
+                    "tool": "sophie_recall",
+                    "arguments": {
+                        "repo": "j4crev/rodedb",
+                        "query": "speculative branch-only",
+                        "paths": ["src/store.rs"]
+                    }
+                }
+            ]
+        }),
+    )
+    .await;
+    let results = batch["results"].as_array().expect("batch results array");
+    assert_eq!(results.len(), 2, "expected 2 batched results: {batch}");
+    assert_eq!(batch["succeeded"], 2, "both batched calls should succeed: {batch}");
+    let branch_lesson_id = results[0]["result"]["lesson"]["id"]
+        .as_str()
+        .expect("branch lesson id in batch result")
+        .to_string();
+    let branch_recalled = results[1]["result"]["lessons"]
+        .as_array()
+        .expect("branch recall lessons");
+    assert!(
+        branch_recalled
+            .iter()
+            .any(|l| l["id"].as_str() == Some(branch_lesson_id.as_str())),
+        "speculative lesson must be visible to recall inside the same branch: {batch}"
+    );
+
+    let diff = mcp_call(
+        5,
+        "branch_diff",
+        json!({ "branch_id": branch_id, "branch_token": branch_token }),
+    )
+    .await;
+    assert!(
+        diff["sql"]["tables"]["lessons"]["puts"]
+            .as_array()
+            .is_some_and(|puts| !puts.is_empty()),
+        "expected lessons put in branch_diff: {diff}"
+    );
+
+    let _ = mcp_call(
+        6,
+        "branch_rm",
+        json!({ "branch_id": branch_id, "branch_token": branch_token }),
+    )
+    .await;
+
+    // Main rodedb store must remain completely untouched by the speculative branch pass.
+    let main_after: RecallResponse = client
+        .post_json(
+            "/v1/recall",
+            &RecallRequest {
+                repo: Some("j4crev/rodedb".to_string()),
+                query: Some("speculative branch-only".to_string()),
+                paths: vec!["src/store.rs".to_string()],
+                include_global: false,
+                include_codified: true,
+                limit: 10,
+            },
+        )
+        .await
+        .expect("main recall after branch_rm");
+    assert!(
+        !main_after.lessons.iter().any(|l| l.id == branch_lesson_id),
+        "branch-only lesson must never leak into main rodedb store"
+    );
+
     server_handle.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }

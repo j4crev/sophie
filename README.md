@@ -61,6 +61,7 @@ Exposed tools:
 - `sophie_supersede`
 - `sophie_feedback`
 - `sophie_status`
+- **Ephemeral CoW Branches (`bebox` v0.7.0 `[branches.mcp]`):** `branch_create`, `branch_call` (single or batched), `branch_diff`, `branch_rm` — fork `rodedb` in microseconds to dry-run speculative retro passes or isolate per-worktree memory without touching main.
 
 ## Wiring into T3 Code & `AGENTS.md`
 

@@ -13,8 +13,23 @@ schema = "schema.sql"
 [mcp]
 path = "/mcp"
 name = "sophie"
-instructions = "Institutional engineering memory and self-improving flywheel. Call sophie_recall before editing unfamiliar files, sophie_pending to review harvested PR comments/commits/session steers (remember: PR decisions trump conflicting session brainstorms), sophie_learn to save distilled rules or dead-ends, and sophie_codify once hardened into a test, script, CI check, or skill."
+instructions = "Institutional engineering memory and self-improving flywheel. Call sophie_recall before editing unfamiliar files, sophie_pending to review harvested PR comments/commits/session steers (remember: PR decisions trump conflicting session brainstorms), sophie_learn to save distilled rules or dead-ends, and sophie_codify once hardened into a test, script, CI check, or skill. Use branch_create + batched branch_call + branch_diff + branch_rm to dry-run speculative retro passes without mutating main."
 auth = "none"
+
+[branches]
+enabled                   = true
+max_active                = 64
+default_ttl_secs          = 900
+max_ttl_secs              = 3600
+max_overlay_mb            = 32
+max_total_overlay_mb      = 256
+allow_candidate_cartridge = false
+default_outbound          = "block"
+
+[branches.mcp]
+enabled         = true
+allow_cartridge = false
+max_batch_calls = 64
 
 # --- HTTP REST API (used by `sophie` CLI and external tooling) ---
 
