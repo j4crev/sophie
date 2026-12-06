@@ -1,0 +1,168 @@
+use std::path::Path;
+use std::process::Command;
+
+use crate::harvest::{SourceHarvest, truncate_chars};
+use crate::types::{RawEventInput, RepoMeta, WatermarkSetRequest, authority, deterministic_id};
+
+/// Harvests ALL git commits (feat, fix, chore, refactor, revert, etc.) since `watermark_sha`.
+pub fn harvest_git(
+    repo: &RepoMeta,
+    watermark_sha: Option<&str>,
+    limit: usize,
+) -> Result<SourceHarvest, String> {
+    let root = Path::new(&repo.root_path);
+
+    // Check if repo has at least one commit.
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .map_err(|e| format!("failed to run git: {e}"))?;
+    if !head.status.success() {
+        return Ok(SourceHarvest {
+            note: Some("git: repository has no commits yet".to_string()),
+            ..Default::default()
+        });
+    }
+    let head_sha = String::from_utf8_lossy(&head.stdout).trim().to_string();
+
+    if watermark_sha.is_some_and(|w| w == head_sha) {
+        return Ok(SourceHarvest {
+            note: Some(format!("git: up to date at {}", &head_sha[..head_sha.len().min(8)])),
+            ..Default::default()
+        });
+    }
+
+    let branch = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["branch", "--show-current"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+
+    // If the watermark commit is an ancestor of HEAD, only walk `watermark..HEAD`.
+    let range = match watermark_sha {
+        Some(wm) if is_ancestor(root, wm, "HEAD") => format!("{wm}..HEAD"),
+        _ => "HEAD".to_string(),
+    };
+
+    // Custom record separator so multi-line commit bodies parse cleanly.
+    let fmt = "%x1e%H%x1f%ct%x1f%s%x1f%b%x1f";
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "log",
+            &range,
+            &format!("-n{}", limit.clamp(1, 500)),
+            "--no-merges",
+            "--name-only",
+            &format!("--format={fmt}"),
+        ])
+        .output()
+        .map_err(|e| format!("failed running git log: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git log failed: {}", stderr.trim()));
+    }
+
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let mut events = Vec::new();
+
+    for rec in raw.split('\x1e') {
+        let rec = rec.trim();
+        if rec.is_empty() {
+            continue;
+        }
+        let mut fields = rec.splitn(5, '\x1f');
+        let sha = fields.next().unwrap_or("").trim();
+        let ts_sec: i64 = fields.next().unwrap_or("0").trim().parse().unwrap_or(0);
+        let subject = fields.next().unwrap_or("").trim();
+        let body_raw = fields.next().unwrap_or("").trim();
+        let files_raw = fields.next().unwrap_or("");
+
+        if sha.is_empty() || subject.is_empty() {
+            continue;
+        }
+
+        let paths: Vec<String> = files_raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(40)
+            .map(ToString::to_string)
+            .collect();
+
+        let signal_kind = classify_commit_signal(subject);
+        let short_sha = &sha[..sha.len().min(10)];
+        let body = if body_raw.is_empty() {
+            if paths.is_empty() {
+                subject.to_string()
+            } else {
+                format!("{subject}\n\nFiles: {}", paths.join(", "))
+            }
+        } else {
+            truncate_chars(&format!("{subject}\n\n{body_raw}"), 2400)
+        };
+
+        events.push(RawEventInput {
+            id: deterministic_id("git", &[&repo.id, sha]),
+            repo_id: repo.id.clone(),
+            source_kind: "git_commit".to_string(),
+            authority: authority::GIT_COMMIT,
+            signal_kind: signal_kind.to_string(),
+            title: truncate_chars(&format!("[{short_sha}] {subject}"), 180),
+            body,
+            branch: branch.clone(),
+            durable_ref: sha.to_string(),
+            paths,
+            occurred_at: ts_sec * 1000,
+        });
+    }
+
+    Ok(SourceHarvest {
+        events,
+        watermark: Some(WatermarkSetRequest {
+            key: format!("git:{}", repo.id),
+            cursor: head_sha,
+        }),
+        note: None,
+    })
+}
+
+fn is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub fn classify_commit_signal(subject: &str) -> &'static str {
+    let lower = subject.to_ascii_lowercase();
+    if lower.starts_with("revert") || lower.contains("revert \"") {
+        "revert"
+    } else if lower.starts_with("fix") || lower.contains("bugfix") || lower.contains("hotfix") {
+        "fix"
+    } else if lower.starts_with("chore") || lower.starts_with("build") || lower.starts_with("ci") {
+        "chore"
+    } else if lower.starts_with("refactor") {
+        "refactor"
+    } else if lower.starts_with("perf") {
+        "perf"
+    } else if lower.starts_with("test") {
+        "test"
+    } else if lower.starts_with("docs") {
+        "docs"
+    } else if lower.starts_with("feat") {
+        "feat"
+    } else {
+        "commit"
+    }
+}

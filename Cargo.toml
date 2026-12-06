@@ -1,0 +1,49 @@
+[package]
+name = "sophie"
+version = "0.1.0"
+edition = "2024"
+description = "Self-improving engineering flywheel CLI & MCP server backed by bebox and rodedb"
+license = "MIT"
+
+[lib]
+name = "sophie"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sophie"
+path = "src/main.rs"
+
+[dependencies]
+bebox-abi = { path = "../bebox/crates/bebox-abi" }
+bebox-core = { path = "../bebox/crates/bebox-core", default-features = false, features = ["sql"] }
+bebox-runtime = { path = "../bebox/crates/bebox-runtime", default-features = false, features = ["sql"] }
+
+bytes = "1.12.1"
+clap = { version = "4.6.7", features = ["derive", "env"] }
+http = "1.5.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.12.0", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1.21", features = ["client-legacy", "tokio", "http1", "http2"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10"
+tokio = { version = "1.54.1", features = ["full"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
+
+[profile.dist]
+inherits = "release"
+debug = 0
+lto = "thin"
+codegen-units = 1
+strip = true

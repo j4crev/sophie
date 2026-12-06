@@ -1,0 +1,709 @@
+use std::path::{Path, PathBuf};
+
+use clap::{Parser, Subcommand};
+use sophie::client::SophieClient;
+use sophie::harvest::git::harvest_git;
+use sophie::harvest::github::harvest_github_prs;
+use sophie::harvest::t3::harvest_t3_sessions;
+use sophie::harvest::{HarvestOptions, resolve_repo_meta};
+use sophie::server::{self, DEFAULT_LISTEN, default_data_dir};
+use sophie::types::{
+    CodifyRequest, CodifyResponse, FeedbackRequest, FeedbackResponse, HarvestBatchRequest,
+    HarvestBatchResponse, LearnRequest, LearnResponse, PendingRequest, PendingResponse,
+    RecallRequest, RecallResponse, StatusRequest, StatusResponse, SupersedeRequest,
+    SupersedeResponse, WatermarkGetRequest, WatermarkResponse, authority,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "sophie",
+    version,
+    about = "Self-improving engineering flywheel CLI & MCP server backed by bebox + rodedb"
+)]
+struct Cli {
+    /// Base URL of the sophie server (HTTP + native /mcp).
+    #[arg(long, env = "SOPHIE_URL", default_value_t = format!("http://{DEFAULT_LISTEN}"), global = true)]
+    url: String,
+
+    /// Data directory for the global rodedb store (used by `serve` and local auto-start).
+    #[arg(long, env = "SOPHIE_DATA_DIR", global = true)]
+    data_dir: Option<PathBuf>,
+
+    /// Do not auto-start a local `sophie serve` daemon when unreachable.
+    #[arg(long, global = true)]
+    no_autostart: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Run the embedded `bebox` (`rodedb` + native `/mcp`) server.
+    Serve {
+        /// Listen address (`host:port`).
+        #[arg(long, default_value = DEFAULT_LISTEN)]
+        listen: String,
+    },
+
+    /// Deterministically harvest git commits, GitHub PRs/reviews, and T3 Code session steers.
+    Harvest {
+        /// Path inside the target git repository.
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Skip git commit harvesting.
+        #[arg(long)]
+        no_git: bool,
+        /// Skip GitHub PR description & review harvesting.
+        #[arg(long)]
+        no_pr: bool,
+        /// Skip T3 Code local session log harvesting.
+        #[arg(long)]
+        no_t3: bool,
+        /// Maximum items per source per run.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Ignore saved watermarks and re-harvest recent history.
+        #[arg(long)]
+        full: bool,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Retrieve relevant active/codified lessons and dead-ends before editing.
+    Recall {
+        /// Optional keyword search query (BM25).
+        query: Option<String>,
+        /// Repository path or canonical repo ID (`owner/repo`). Defaults to current directory.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Search across all repositories instead of scoping to the current repo.
+        #[arg(long)]
+        all: bool,
+        /// File paths being edited or investigated (repeatable).
+        #[arg(long = "path", short = 'p')]
+        paths: Vec<String>,
+        /// Exclude global cross-repo lessons.
+        #[arg(long)]
+        no_global: bool,
+        /// Exclude already-codified lessons.
+        #[arg(long)]
+        no_codified: bool,
+        /// Maximum number of lessons to return.
+        #[arg(long, default_value_t = 15)]
+        limit: usize,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List uncodified harvested signals ordered by authority (PR > commit > session).
+    Pending {
+        /// Repository path or canonical repo ID. Defaults to current directory.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Show pending signals across all repositories.
+        #[arg(long)]
+        all: bool,
+        /// Filter by source kind (`pr_description`, `pr_review`, `git_commit`, `session_steer`).
+        #[arg(long)]
+        source: Option<String>,
+        /// Maximum pending events to return.
+        #[arg(long, default_value_t = 40)]
+        limit: usize,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Save a distilled, self-contained lesson or dead-end.
+    Learn {
+        /// Short imperative headline.
+        #[arg(long)]
+        title: String,
+        /// Self-contained actionable guidance or failure mode.
+        #[arg(long)]
+        body: String,
+        /// Repository path or canonical repo ID (defaults to current directory unless `--global`).
+        #[arg(long)]
+        repo: Option<String>,
+        /// Store as a global cross-repo lesson instead of repo-scoped.
+        #[arg(long)]
+        global: bool,
+        /// Memory kind: `rule`, `dead_end`, `decision`, or `pitfall`.
+        #[arg(long, default_value = "rule")]
+        kind: String,
+        /// Authority level: 0=manual, 1=pr, 2=git_commit, 3=session.
+        #[arg(long, default_value_t = 0)]
+        authority: i64,
+        /// Repo-relative file path or glob pattern (repeatable).
+        #[arg(long = "path", short = 'p')]
+        paths: Vec<String>,
+        /// Optional durable PR URL or commit SHA.
+        #[arg(long = "ref", default_value = "")]
+        durable_ref: String,
+        /// Pending raw_event IDs consumed by this lesson (repeatable).
+        #[arg(long = "consume")]
+        consume_event_ids: Vec<String>,
+        /// Older lesson IDs superseded by this lesson (repeatable).
+        #[arg(long = "supersedes")]
+        supersedes: Vec<String>,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Mark a lesson as hardened into a durable repo artifact (`test`, `script`, `ci`, `skill`, `doc`).
+    Codify {
+        /// Lesson ID (`les_...`).
+        lesson_id: String,
+        /// Artifact kind: `test`, `script`, `ci`, `skill`, or `doc`.
+        #[arg(long)]
+        kind: String,
+        /// Repo-relative path to the test, script, CI check, or skill file.
+        #[arg(long)]
+        path: String,
+        /// Optional commit SHA where the guardrail landed.
+        #[arg(long, default_value = "")]
+        commit: String,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Retire an older or conflicting lesson in favor of a winning higher-authority lesson.
+    Supersede {
+        old_lesson_id: String,
+        new_lesson_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Vote helpful/harmful/dismiss on a lesson, or dismiss noisy pending raw_events.
+    Feedback {
+        /// `helpful`, `harmful`, or `dismiss`.
+        #[arg(long)]
+        vote: String,
+        /// Lesson ID to rate or dismiss.
+        #[arg(long)]
+        lesson: Option<String>,
+        /// Pending raw_event IDs to dismiss (repeatable, requires `--vote dismiss`).
+        #[arg(long = "event")]
+        event_ids: Vec<String>,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show flywheel metrics and codification ratio.
+    Status {
+        /// Repository path or canonical repo ID.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Show global metrics across all repositories.
+        #[arg(long)]
+        all: bool,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+
+    if let Err(err) = run(cli.command, cli.url, data_dir, !cli.no_autostart).await {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
+}
+
+async fn run(
+    command: Commands,
+    url: String,
+    data_dir: PathBuf,
+    autostart: bool,
+) -> Result<(), String> {
+    match command {
+        Commands::Serve { listen } => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                )
+                .init();
+            server::run_server(data_dir, listen).await
+        }
+        Commands::Harvest {
+            repo,
+            no_git,
+            no_pr,
+            no_t3,
+            limit,
+            full,
+            json,
+        } => {
+            let client = SophieClient::new(url, data_dir, autostart);
+            run_harvest(
+                &client,
+                HarvestOptions {
+                    repo_path: repo,
+                    include_git: !no_git,
+                    include_pr: !no_pr,
+                    include_t3: !no_t3,
+                    limit,
+                    full,
+                },
+                json,
+            )
+            .await
+        }
+        Commands::Recall {
+            query,
+            repo,
+            all,
+            paths,
+            no_global,
+            no_codified,
+            limit,
+            json,
+        } => {
+            let client = SophieClient::new(url, data_dir, autostart);
+            let repo_id = if all {
+                None
+            } else {
+                resolve_repo_arg(repo.as_deref())
+            };
+            let resp: RecallResponse = client
+                .post_json(
+                    "/v1/recall",
+                    &RecallRequest {
+                        repo: repo_id,
+                        query,
+                        paths,
+                        include_global: !no_global,
+                        include_codified: !no_codified,
+                        limit,
+                    },
+                )
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            } else {
+                print_recall(&resp);
+            }
+            Ok(())
+        }
+        Commands::Pending {
+            repo,
+            all,
+            source,
+            limit,
+            json,
+        } => {
+            let client = SophieClient::new(url, data_dir, autostart);
+            let repo_id = if all {
+                None
+            } else {
+                resolve_repo_arg(repo.as_deref())
+            };
+            let resp: PendingResponse = client
+                .post_json(
+                    "/v1/pending",
+                    &PendingRequest {
+                        repo: repo_id,
+                        source_kind: source,
+                        limit,
+                    },
+                )
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            } else {
+                print_pending(&resp);
+            }
+            Ok(())
+        }
+        Commands::Learn {
+            title,
+            body,
+            repo,
+            global,
+            kind,
+            authority: auth,
+            paths,
+            durable_ref,
+            consume_event_ids,
+            supersedes,
+            json,
+        } => {
+            let client = SophieClient::new(url, data_dir, autostart);
+            let scope = if global { "global" } else { "repo" }.to_string();
+            let repo_id = if global {
+                None
+            } else {
+                resolve_repo_arg(repo.as_deref())
+            };
+            let resp: LearnResponse = client
+                .post_json(
+                    "/v1/learn",
+                    &LearnRequest {
+                        title,
+                        body,
+                        repo: repo_id,
+                        scope,
+                        kind,
+                        authority: auth,
+                        paths,
+                        durable_ref,
+                        consume_event_ids,
+                        supersedes,
+                    },
+                )
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            } else {
+                println!(
+                    "Saved {} [{} | {} | {}] ({})",
+                    resp.lesson.id,
+                    resp.lesson.scope,
+                    resp.lesson.kind,
+                    resp.lesson.authority_label,
+                    resp.lesson.title
+                );
+                if resp.consumed_events > 0 || resp.superseded_lessons > 0 {
+                    println!(
+                        "  consumed_events={} superseded_lessons={}",
+                        resp.consumed_events, resp.superseded_lessons
+                    );
+                }
+            }
+            Ok(())
+        }
+        Commands::Codify {
+            lesson_id,
+            kind,
+            path,
+            commit,
+            json,
+        } => {
+            let client = SophieClient::new(url, data_dir, autostart);
+            let resp: CodifyResponse = client
+                .post_json(
+                    "/v1/codify",
+                    &CodifyRequest {
+                        lesson_id,
+                        kind,
+                        path,
+                        commit,
+                    },
+                )
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            } else {
+                println!(
+                    "Codified {} -> {} at `{}`",
+                    resp.lesson.id, resp.lesson.codified_kind, resp.lesson.codified_path
+                );
+            }
+            Ok(())
+        }
+        Commands::Supersede {
+            old_lesson_id,
+            new_lesson_id,
+            json,
+        } => {
+            let client = SophieClient::new(url, data_dir, autostart);
+            let resp: SupersedeResponse = client
+                .post_json(
+                    "/v1/supersede",
+                    &SupersedeRequest {
+                        old_lesson_id,
+                        new_lesson_id,
+                    },
+                )
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            } else if resp.updated {
+                println!(
+                    "Superseded {} -> {}",
+                    resp.old_lesson_id, resp.new_lesson_id
+                );
+            } else {
+                println!("No lesson found with id {}", resp.old_lesson_id);
+            }
+            Ok(())
+        }
+        Commands::Feedback {
+            vote,
+            lesson,
+            event_ids,
+            json,
+        } => {
+            let client = SophieClient::new(url, data_dir, autostart);
+            let resp: FeedbackResponse = client
+                .post_json(
+                    "/v1/feedback",
+                    &FeedbackRequest {
+                        lesson_id: lesson,
+                        event_ids,
+                        vote,
+                    },
+                )
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            } else {
+                println!(
+                    "Feedback recorded (lesson_updated={}, events_dismissed={})",
+                    resp.lesson_updated, resp.events_dismissed
+                );
+            }
+            Ok(())
+        }
+        Commands::Status { repo, all, json } => {
+            let client = SophieClient::new(url, data_dir, autostart);
+            let repo_id = if all {
+                None
+            } else {
+                repo.as_deref().and_then(|r| resolve_repo_arg(Some(r)))
+            };
+            let resp: StatusResponse = client
+                .post_json("/v1/status", &StatusRequest { repo: repo_id })
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            } else {
+                let scope_label = resp.repo_filter.as_deref().unwrap_or("all repos");
+                println!("sophie status ({scope_label}) @ {}", client.base_url());
+                println!("  MCP endpoint:      {}/mcp", client.base_url());
+                println!("  Repos tracked:     {}", resp.repos_tracked);
+                println!(
+                    "  Harvested events:  {} total ({} pending)",
+                    resp.raw_events_total, resp.raw_events_pending
+                );
+                println!(
+                    "  Lessons:           {} active, {} codified, {} dead-ends, {} superseded",
+                    resp.lessons_active,
+                    resp.lessons_codified,
+                    resp.lessons_dead_ends,
+                    resp.lessons_superseded
+                );
+                println!(
+                    "  Codification rate: {:.0}%",
+                    resp.codification_ratio * 100.0
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn run_harvest(
+    client: &SophieClient,
+    opts: HarvestOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let repo = resolve_repo_meta(&opts.repo_path)?;
+    client.ensure_running().await?;
+
+    let mut all_events = Vec::new();
+    let mut all_watermarks = Vec::new();
+    let mut notes = Vec::new();
+
+    // 1. GitHub PRs & human reviews (Authority 1)
+    if opts.include_pr {
+        let wm = if opts.full {
+            None
+        } else {
+            fetch_watermark(client, &format!("gh_pr:{}", repo.id)).await
+        };
+        let res = harvest_github_prs(&repo, wm.as_deref(), opts.limit)?;
+        if let Some(n) = res.note {
+            notes.push(n);
+        }
+        all_events.extend(res.events);
+        if let Some(w) = res.watermark {
+            all_watermarks.push(w);
+        }
+    }
+
+    // 2. Git commits — ALL commit types (Authority 2)
+    if opts.include_git {
+        let wm = if opts.full {
+            None
+        } else {
+            fetch_watermark(client, &format!("git:{}", repo.id)).await
+        };
+        let res = harvest_git(&repo, wm.as_deref(), opts.limit)?;
+        if let Some(n) = res.note {
+            notes.push(n);
+        }
+        all_events.extend(res.events);
+        if let Some(w) = res.watermark {
+            all_watermarks.push(w);
+        }
+    }
+
+    // 3. T3 Code unified local session logs (Authority 3)
+    if opts.include_t3 {
+        let wm = if opts.full {
+            None
+        } else {
+            fetch_watermark(client, &format!("t3:{}", repo.id)).await
+        };
+        let res = harvest_t3_sessions(&repo, wm.as_deref(), opts.limit)?;
+        if let Some(n) = res.note {
+            notes.push(n);
+        }
+        all_events.extend(res.events);
+        if let Some(w) = res.watermark {
+            all_watermarks.push(w);
+        }
+    }
+
+    let resp: HarvestBatchResponse = client
+        .post_json(
+            "/v1/harvest",
+            &HarvestBatchRequest {
+                repo: Some(repo.clone()),
+                events: all_events,
+                watermarks: all_watermarks,
+            },
+        )
+        .await?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "repo": repo,
+                "result": resp,
+                "notes": notes,
+            }))
+            .unwrap()
+        );
+    } else {
+        println!(
+            "Harvested `{}`: {} new, {} updated ({} total received, {} watermarks saved)",
+            repo.id, resp.inserted, resp.updated, resp.total_received, resp.watermarks_saved
+        );
+        for note in notes {
+            println!("  note: {note}");
+        }
+    }
+    Ok(())
+}
+
+async fn fetch_watermark(client: &SophieClient, key: &str) -> Option<String> {
+    let resp: Result<WatermarkResponse, String> = client
+        .post_json(
+            "/v1/watermarks/get",
+            &WatermarkGetRequest {
+                key: key.to_string(),
+            },
+        )
+        .await;
+    resp.ok().and_then(|r| r.cursor)
+}
+
+/// Resolves `--repo`: if omitted, detects from current directory; if a path exists on disk,
+/// resolves its git repo slug; otherwise treats the string directly as a canonical `owner/repo` ID.
+fn resolve_repo_arg(arg: Option<&str>) -> Option<String> {
+    match arg {
+        None => resolve_repo_meta(Path::new(".")).ok().map(|m| m.id),
+        Some(raw) if raw.trim().is_empty() => None,
+        Some(raw) => {
+            let p = Path::new(raw);
+            if p.exists() {
+                resolve_repo_meta(p).ok().map(|m| m.id)
+            } else {
+                Some(raw.trim().to_string())
+            }
+        }
+    }
+}
+
+fn print_recall(resp: &RecallResponse) {
+    if resp.lessons.is_empty() {
+        println!("No matching lessons found.");
+        return;
+    }
+    println!(
+        "Recalled {} of {} matching lessons:\n",
+        resp.lessons.len(),
+        resp.total_matched
+    );
+    for l in &resp.lessons {
+        let badge = if l.status == "codified" {
+            format!("CODIFIED:{}:{}", l.codified_kind, l.codified_path)
+        } else {
+            l.status.to_uppercase()
+        };
+        let scope_tag = if l.scope == "global" {
+            "global".to_string()
+        } else {
+            l.repo_id.clone()
+        };
+        println!(
+            "- [{}] {} ({} | {} | auth:{} | +{} -{})",
+            l.id, l.title, scope_tag, l.kind, l.authority_label, l.helpful_count, l.harmful_count
+        );
+        println!("  status: {badge}");
+        if !l.paths.is_empty() {
+            println!("  paths:  {}", l.paths.join(", "));
+        }
+        if !l.durable_ref.is_empty() {
+            println!("  ref:    {}", l.durable_ref);
+        }
+        for line in l.body.lines() {
+            println!("  {line}");
+        }
+        println!();
+    }
+}
+
+fn print_pending(resp: &PendingResponse) {
+    if resp.events.is_empty() {
+        println!("No pending harvested events.");
+        return;
+    }
+    println!("Precedence: {}\n", resp.precedence_rule);
+    if !resp.conflict_hints.is_empty() {
+        println!("Conflict hints (PR trumps session):");
+        for h in &resp.conflict_hints {
+            println!("  ! {}", h.guidance);
+        }
+        println!();
+    }
+    println!("Pending events ({}):\n", resp.events.len());
+    for ev in &resp.events {
+        println!(
+            "- [{}] (A{} {} | {}) {}",
+            ev.id,
+            ev.authority,
+            authority::label(ev.authority),
+            ev.source_kind,
+            ev.title
+        );
+        if !ev.branch.is_empty() {
+            println!("  branch: {}", ev.branch);
+        }
+        if !ev.paths.is_empty() {
+            println!("  paths:  {}", ev.paths.join(", "));
+        }
+        if !ev.durable_ref.is_empty() {
+            println!("  ref:    {}", ev.durable_ref);
+        }
+        for line in ev.body.lines().take(6) {
+            println!("  > {line}");
+        }
+        println!();
+    }
+}

@@ -1,0 +1,132 @@
+[app]
+name = "sophie"
+version = 1
+
+[server]
+listen = "__SOPHIE_LISTEN__"
+
+[sql]
+dir = "__SOPHIE_SQL_DIR__"
+memory_limit_mb = 64
+schema = "schema.sql"
+
+[mcp]
+path = "/mcp"
+name = "sophie"
+instructions = "Institutional engineering memory and self-improving flywheel. Call sophie_recall before editing unfamiliar files, sophie_pending to review harvested PR comments/commits/session steers (remember: PR decisions trump conflicting session brainstorms), sophie_learn to save distilled rules or dead-ends, and sophie_codify once hardened into a test, script, CI check, or skill."
+auth = "none"
+
+# --- HTTP REST API (used by `sophie` CLI and external tooling) ---
+
+[[route]]
+path = "/health"
+method = "GET"
+auth = "none"
+respond = { status = 200, json = { ok = true, service = "sophie", version = "0.1.0" } }
+
+[[route]]
+path = "/v1/watermarks/get"
+method = "POST"
+auth = "none"
+handler = "handlers/sophie.rs#get_watermark"
+
+[[route]]
+path = "/v1/watermarks/set"
+method = "POST"
+auth = "none"
+handler = "handlers/sophie.rs#set_watermark"
+
+[[route]]
+path = "/v1/harvest"
+method = "POST"
+auth = "none"
+handler = "handlers/sophie.rs#ingest_harvest"
+
+[[route]]
+path = "/v1/recall"
+method = "POST"
+auth = "none"
+handler = "handlers/sophie.rs#recall"
+
+[[route]]
+path = "/v1/pending"
+method = "POST"
+auth = "none"
+handler = "handlers/sophie.rs#pending"
+
+[[route]]
+path = "/v1/learn"
+method = "POST"
+auth = "none"
+handler = "handlers/sophie.rs#learn"
+
+[[route]]
+path = "/v1/codify"
+method = "POST"
+auth = "none"
+handler = "handlers/sophie.rs#codify"
+
+[[route]]
+path = "/v1/supersede"
+method = "POST"
+auth = "none"
+handler = "handlers/sophie.rs#supersede"
+
+[[route]]
+path = "/v1/feedback"
+method = "POST"
+auth = "none"
+handler = "handlers/sophie.rs#feedback"
+
+[[route]]
+path = "/v1/status"
+method = "POST"
+auth = "none"
+handler = "handlers/sophie.rs#status"
+
+# --- Native MCP Tools (shared handlers, strongly-typed JSON Schema inputs) ---
+
+[[mcp.tool]]
+name = "sophie_recall"
+description = "Retrieve active and codified lessons or dead-ends scoped to a repo (plus global lessons), ranked by file path match, BM25 query relevance, authority, and helpfulness. Automatically excludes superseded and dismissed lessons."
+handler = "handlers/sophie.rs#recall"
+annotations = { read_only = true }
+input = { type = "object", properties = { repo = { type = "string", description = "Canonical repo ID (e.g. owner/repo); omit for global-only or cross-repo search" }, query = { type = "string", description = "Optional keyword search query (BM25)" }, paths = { type = "array", items = { type = "string" }, description = "Optional list of file paths being edited or investigated" }, include_global = { type = "boolean", description = "Include global lessons alongside repo lessons (default true)" }, include_codified = { type = "boolean", description = "Include already-codified lessons (default true)" }, limit = { type = "integer", minimum = 1, maximum = 100, description = "Maximum lessons to return (default 15)" } } }
+
+[[mcp.tool]]
+name = "sophie_pending"
+description = "List uncodified harvested signals (PR descriptions/review comments, git commits, and session steers) ordered by authority (1=PR > 2=commit > 3=session), with conflict hints whenever a PR touches the same branch or files as earlier session steers."
+handler = "handlers/sophie.rs#pending"
+annotations = { read_only = true }
+input = { type = "object", properties = { repo = { type = "string", description = "Filter to a specific repo ID" }, source_kind = { type = "string", description = "Optional filter: pr_description, pr_review, git_commit, or session_steer" }, limit = { type = "integer", minimum = 1, maximum = 200, description = "Maximum pending events to return (default 40)" } } }
+
+[[mcp.tool]]
+name = "sophie_learn"
+description = "Save a distilled, self-contained lesson or dead-end. Remember: PR descriptions and review comments trump conflicting session brainstorms. Optionally mark consumed pending event IDs as processed and supersede conflicting lower-authority lessons."
+handler = "handlers/sophie.rs#learn"
+input = { type = "object", required = ["title", "body"], properties = { title = { type = "string", minLength = 1, description = "Short imperative headline for the lesson or dead-end" }, body = { type = "string", minLength = 1, description = "Self-contained actionable guidance, rationale, or failure mode" }, repo = { type = "string", description = "Repo ID (required unless scope is global)" }, scope = { type = "string", enum = ["repo", "global"], description = "Scope: repo (default) or global" }, kind = { type = "string", enum = ["rule", "dead_end", "decision", "pitfall"], description = "Kind of memory (default rule)" }, authority = { type = "integer", minimum = 0, maximum = 3, description = "0=manual, 1=pr_review/desc (highest harvested), 2=git_commit, 3=session_steer" }, paths = { type = "array", items = { type = "string" }, description = "Optional repo-relative file paths or glob patterns this lesson applies to" }, durable_ref = { type = "string", description = "Optional durable PR URL or commit SHA (never an ephemeral local thread ID)" }, consume_event_ids = { type = "array", items = { type = "string" }, description = "Optional pending raw_event IDs to mark as processed" }, supersedes = { type = "array", items = { type = "string" }, description = "Optional older lesson IDs superseded by this lesson" } } }
+
+[[mcp.tool]]
+name = "sophie_codify"
+description = "Mark a lesson as hardened into a durable repo artifact (test, script, ci check, skill, or doc) so future agents cannot repeat the error."
+handler = "handlers/sophie.rs#codify"
+input = { type = "object", required = ["lesson_id", "kind", "path"], properties = { lesson_id = { type = "string", minLength = 1 }, kind = { type = "string", enum = ["test", "script", "ci", "skill", "doc"] }, path = { type = "string", minLength = 1, description = "Repo-relative path to the test, script, CI workflow, or skill file" }, commit = { type = "string", description = "Optional commit SHA where the guardrail landed" } } }
+
+[[mcp.tool]]
+name = "sophie_supersede"
+description = "Retire an older or conflicting lesson in favor of a winning higher-authority lesson."
+handler = "handlers/sophie.rs#supersede"
+input = { type = "object", required = ["old_lesson_id", "new_lesson_id"], properties = { old_lesson_id = { type = "string", minLength = 1 }, new_lesson_id = { type = "string", minLength = 1 } } }
+
+[[mcp.tool]]
+name = "sophie_feedback"
+description = "Record helpful, harmful, or dismiss feedback on a lesson, or dismiss noisy pending raw_events."
+handler = "handlers/sophie.rs#feedback"
+input = { type = "object", required = ["vote"], properties = { lesson_id = { type = "string", description = "Lesson ID to rate or dismiss" }, event_ids = { type = "array", items = { type = "string" }, description = "Optional pending raw_event IDs to dismiss" }, vote = { type = "string", enum = ["helpful", "harmful", "dismiss"] } } }
+
+[[mcp.tool]]
+name = "sophie_status"
+description = "Show flywheel metrics: harvested events, pending queue, active lessons, dead-ends, codified lessons, and codification ratio."
+handler = "handlers/sophie.rs#status"
+annotations = { read_only = true }
+input = { type = "object", properties = { repo = { type = "string", description = "Optional repo ID filter" } } }

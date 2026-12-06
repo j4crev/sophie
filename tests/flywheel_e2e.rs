@@ -1,0 +1,382 @@
+use std::net::TcpListener;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{Method, Request, header};
+use http_body_util::{BodyExt, Full};
+use hyper_util::client::legacy::{Client, connect::HttpConnector};
+use hyper_util::rt::TokioExecutor;
+use serde_json::{Value, json};
+use sophie::client::SophieClient;
+use sophie::server::run_server;
+use sophie::types::{
+    CodifyRequest, CodifyResponse, FeedbackRequest, FeedbackResponse, HarvestBatchRequest,
+    HarvestBatchResponse, LearnRequest, LearnResponse, PendingRequest, PendingResponse,
+    RawEventInput, RecallRequest, RecallResponse, RepoMeta, StatusRequest, StatusResponse,
+    WatermarkGetRequest, WatermarkResponse, WatermarkSetRequest, authority,
+};
+
+fn free_local_addr() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    format!("127.0.0.1:{port}")
+}
+
+#[tokio::test]
+async fn end_to_end_flywheel_and_mcp() {
+    let tmp = std::env::temp_dir().join(format!(
+        "sophie_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let listen = free_local_addr();
+    let base_url = format!("http://{listen}");
+
+    let server_dir = tmp.clone();
+    let server_listen = listen.clone();
+    let server_handle = tokio::spawn(async move {
+        let _ = run_server(server_dir, server_listen).await;
+    });
+
+    let client = SophieClient::new(base_url.clone(), tmp.clone(), false);
+    let mut ready = false;
+    for _ in 0..50 {
+        if client.ping().await {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready, "sophie embedded bebox server failed to boot");
+
+    // 1. Harvest a PR decision (A1), a chore git commit (A2), and a conflicting session steer (A3).
+    let harvest_resp: HarvestBatchResponse = client
+        .post_json(
+            "/v1/harvest",
+            &HarvestBatchRequest {
+                repo: Some(RepoMeta {
+                    id: "j4crev/rodedb".to_string(),
+                    root_path: "/home/dev/code/rodedb".to_string(),
+                    remote_url: "https://github.com/j4crev/rodedb".to_string(),
+                }),
+                events: vec![
+                    RawEventInput {
+                        id: "t3_brainstorm_1".to_string(),
+                        repo_id: "j4crev/rodedb".to_string(),
+                        source_kind: "session_steer".to_string(),
+                        authority: authority::SESSION_STEER,
+                        signal_kind: "correction".to_string(),
+                        title: "Session steer: maybe allow unsafe in page cache".to_string(),
+                        body: "What if we use unsafe pointers in src/cache.rs for speed?"
+                            .to_string(),
+                        branch: "feat/cache-opt".to_string(),
+                        durable_ref: String::new(),
+                        paths: vec!["src/cache.rs".to_string()],
+                        occurred_at: 1_700_000_001_000,
+                    },
+                    RawEventInput {
+                        id: "git_chore_1".to_string(),
+                        repo_id: "j4crev/rodedb".to_string(),
+                        source_kind: "git_commit".to_string(),
+                        authority: authority::GIT_COMMIT,
+                        signal_kind: "chore".to_string(),
+                        title: "[abc123] chore: enforce forbid(unsafe_code) in CI".to_string(),
+                        body: "Keep rodedb 100% safe Rust.".to_string(),
+                        branch: "feat/cache-opt".to_string(),
+                        durable_ref: "abc123".to_string(),
+                        paths: vec!["src/lib.rs".to_string()],
+                        occurred_at: 1_700_000_002_000,
+                    },
+                    RawEventInput {
+                        id: "pr_final_1".to_string(),
+                        repo_id: "j4crev/rodedb".to_string(),
+                        source_kind: "pr_review".to_string(),
+                        authority: authority::PR,
+                        signal_kind: "correction".to_string(),
+                        title: "PR #12 review: never introduce unsafe in src/cache.rs".to_string(),
+                        body: "We decided to keep 100% safe Rust across rodedb, including cache.rs."
+                            .to_string(),
+                        branch: "feat/cache-opt".to_string(),
+                        durable_ref: "https://github.com/j4crev/rodedb/pull/12".to_string(),
+                        paths: vec!["src/cache.rs".to_string()],
+                        occurred_at: 1_700_000_003_000,
+                    },
+                ],
+                watermarks: vec![WatermarkSetRequest {
+                    key: "git:j4crev/rodedb".to_string(),
+                    cursor: "abc123".to_string(),
+                }],
+            },
+        )
+        .await
+        .expect("harvest succeeds");
+
+    assert_eq!(harvest_resp.inserted, 3);
+    assert_eq!(harvest_resp.watermarks_saved, 1);
+
+    // Verify watermark round-trip.
+    let wm: WatermarkResponse = client
+        .post_json(
+            "/v1/watermarks/get",
+            &WatermarkGetRequest {
+                key: "git:j4crev/rodedb".to_string(),
+            },
+        )
+        .await
+        .expect("watermark get succeeds");
+    assert_eq!(wm.cursor.as_deref(), Some("abc123"));
+
+    // 2. Pending should order PR (A1) before git (A2) before session (A3) AND emit a conflict hint!
+    let pending: PendingResponse = client
+        .post_json(
+            "/v1/pending",
+            &PendingRequest {
+                repo: Some("j4crev/rodedb".to_string()),
+                source_kind: None,
+                limit: 20,
+            },
+        )
+        .await
+        .expect("pending succeeds");
+    assert_eq!(pending.events.len(), 3);
+    assert_eq!(pending.events[0].id, "pr_final_1");
+    assert_eq!(pending.events[1].id, "git_chore_1");
+    assert_eq!(pending.events[2].id, "t3_brainstorm_1");
+    assert_eq!(pending.conflict_hints.len(), 1);
+    assert_eq!(pending.conflict_hints[0].pr_event_id, "pr_final_1");
+    assert_eq!(pending.conflict_hints[0].session_event_id, "t3_brainstorm_1");
+
+    // 3. Learn an early tentative session lesson, then supersede it with the PR decision + add a global rule.
+    let old_lesson: LearnResponse = client
+        .post_json(
+            "/v1/learn",
+            &LearnRequest {
+                title: "Consider unsafe pointers in cache".to_string(),
+                body: "Early brainstorm about unsafe cache pointers.".to_string(),
+                repo: Some("j4crev/rodedb".to_string()),
+                scope: "repo".to_string(),
+                kind: "decision".to_string(),
+                authority: authority::SESSION_STEER,
+                paths: vec!["src/cache.rs".to_string()],
+                durable_ref: String::new(),
+                consume_event_ids: vec![],
+                supersedes: vec![],
+            },
+        )
+        .await
+        .expect("old lesson saved");
+
+    let winning_lesson: LearnResponse = client
+        .post_json(
+            "/v1/learn",
+            &LearnRequest {
+                title: "Never use unsafe in rodedb".to_string(),
+                body: "rodedb enforces #![forbid(unsafe_code)] everywhere, including src/cache.rs."
+                    .to_string(),
+                repo: Some("j4crev/rodedb".to_string()),
+                scope: "repo".to_string(),
+                kind: "rule".to_string(),
+                authority: authority::PR,
+                paths: vec!["src/*.rs".to_string()],
+                durable_ref: "https://github.com/j4crev/rodedb/pull/12".to_string(),
+                consume_event_ids: vec![
+                    "pr_final_1".to_string(),
+                    "t3_brainstorm_1".to_string(),
+                ],
+                supersedes: vec![old_lesson.lesson.id.clone()],
+            },
+        )
+        .await
+        .expect("winning lesson saved");
+    assert_eq!(winning_lesson.consumed_events, 2);
+    assert_eq!(winning_lesson.superseded_lessons, 1);
+
+    let _global_dead_end: LearnResponse = client
+        .post_json(
+            "/v1/learn",
+            &LearnRequest {
+                title: "Dead end: custom per-language linter plugins in v1".to_string(),
+                body: "Prefer repo tests and CI scripts before building custom AST linters."
+                    .to_string(),
+                repo: None,
+                scope: "global".to_string(),
+                kind: "dead_end".to_string(),
+                authority: authority::MANUAL,
+                paths: vec![],
+                durable_ref: String::new(),
+                consume_event_ids: vec![],
+                supersedes: vec![],
+            },
+        )
+        .await
+        .expect("global dead-end saved");
+
+    // 4. Codify the winning lesson & vote helpful.
+    let codified: CodifyResponse = client
+        .post_json(
+            "/v1/codify",
+            &CodifyRequest {
+                lesson_id: winning_lesson.lesson.id.clone(),
+                kind: "ci".to_string(),
+                path: "src/lib.rs".to_string(),
+                commit: "abc123".to_string(),
+            },
+        )
+        .await
+        .expect("codify succeeds");
+    assert_eq!(codified.lesson.status, "codified");
+    assert_eq!(codified.lesson.codified_kind, "ci");
+
+    let fb: FeedbackResponse = client
+        .post_json(
+            "/v1/feedback",
+            &FeedbackRequest {
+                lesson_id: Some(winning_lesson.lesson.id.clone()),
+                event_ids: vec![],
+                vote: "helpful".to_string(),
+            },
+        )
+        .await
+        .expect("feedback succeeds");
+    assert!(fb.lesson_updated);
+
+    // 5. Recall with BM25 + path glob should return winning lesson first and NEVER return superseded lesson.
+    let recalled: RecallResponse = client
+        .post_json(
+            "/v1/recall",
+            &RecallRequest {
+                repo: Some("j4crev/rodedb".to_string()),
+                query: Some("unsafe cache".to_string()),
+                paths: vec!["src/cache.rs".to_string()],
+                include_global: true,
+                include_codified: true,
+                limit: 10,
+            },
+        )
+        .await
+        .expect("recall succeeds");
+    assert!(
+        !recalled
+            .lessons
+            .iter()
+            .any(|l| l.id == old_lesson.lesson.id),
+        "superseded lesson must not be recalled"
+    );
+    assert_eq!(recalled.lessons[0].id, winning_lesson.lesson.id);
+    assert_eq!(recalled.lessons[0].helpful_count, 1);
+
+    // 6. Status metrics.
+    let st: StatusResponse = client
+        .post_json(
+            "/v1/status",
+            &StatusRequest {
+                repo: Some("j4crev/rodedb".to_string()),
+            },
+        )
+        .await
+        .expect("status succeeds");
+    assert_eq!(st.raw_events_total, 3);
+    assert_eq!(st.raw_events_pending, 1); // only git_chore_1 left pending
+    assert_eq!(st.lessons_codified, 1);
+    assert_eq!(st.lessons_superseded, 1);
+
+    // 7. Native `bebox` Streamable HTTP `/mcp` (MCP 2026-07-28) tools/list & tools/call!
+    let http_client = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+    let mcp_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("{base_url}/mcp"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", "tools/list")
+        .body(Full::new(Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                        "io.modelcontextprotocol/clientInfo": { "name": "sophie-test", "version": "0.1.0" }
+                    }
+                }
+            }))
+            .unwrap(),
+        )))
+        .unwrap();
+    let mcp_resp = http_client.request(mcp_req).await.expect("mcp tools/list");
+    let mcp_status = mcp_resp.status();
+    let mcp_bytes = mcp_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        mcp_status,
+        200,
+        "mcp tools/list failed: {}",
+        String::from_utf8_lossy(&mcp_bytes)
+    );
+    let mcp_json: Value = serde_json::from_slice(&mcp_bytes).expect("valid mcp json");
+    let tools = mcp_json["result"]["tools"].as_array().expect("tools array");
+    assert!(
+        tools.iter().any(|t| t["name"] == "sophie_recall"),
+        "sophie_recall tool must be listed on /mcp"
+    );
+
+    let call_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("{base_url}/mcp"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", "tools/call")
+        .header("Mcp-Name", "sophie_recall")
+        .body(Full::new(Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                        "io.modelcontextprotocol/clientInfo": { "name": "sophie-test", "version": "0.1.0" }
+                    },
+                    "name": "sophie_recall",
+                    "arguments": {
+                        "repo": "j4crev/rodedb",
+                        "query": "unsafe",
+                        "paths": ["src/cache.rs"]
+                    }
+                }
+            }))
+            .unwrap(),
+        )))
+        .unwrap();
+    let call_resp = http_client.request(call_req).await.expect("mcp tools/call");
+    let call_status = call_resp.status();
+    let call_bytes = call_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        call_status,
+        200,
+        "mcp tools/call failed: {}",
+        String::from_utf8_lossy(&call_bytes)
+    );
+    let call_json: Value = serde_json::from_slice(&call_bytes).expect("valid mcp call json");
+    assert!(
+        call_json["result"]["isError"].is_null() || call_json["result"]["isError"] == false,
+        "mcp call returned error: {call_json}"
+    );
+    let structured = &call_json["result"]["structuredContent"];
+    assert_eq!(
+        structured["lessons"][0]["id"],
+        Value::String(winning_lesson.lesson.id.clone())
+    );
+
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
