@@ -641,6 +641,34 @@ pub struct StatusResponse {
     pub codification_ratio: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterRepoResponse {
+    pub repo: RepoMeta,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchDirEntry {
+    pub path: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchListResponse {
+    pub dirs: Vec<WatchDirEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchMutateRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchMutateResponse {
+    pub path: String,
+    pub changed: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

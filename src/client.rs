@@ -96,18 +96,25 @@ impl SophieClient {
     }
 
     pub async fn ping(&self) -> bool {
+        self.health().await.is_some()
+    }
+
+    pub async fn health(&self) -> Option<serde_json::Value> {
         let url = format!("{}/health", self.base_url);
-        let Ok(req) = Request::builder()
+        let req = Request::builder()
             .method(Method::GET)
             .uri(&url)
             .body(Full::new(Bytes::new()))
-        else {
-            return false;
-        };
-        matches!(
-            tokio::time::timeout(Duration::from_millis(400), self.http.request(req)).await,
-            Ok(Ok(resp)) if resp.status() == StatusCode::OK
-        )
+            .ok()?;
+        let resp = tokio::time::timeout(Duration::from_millis(500), self.http.request(req))
+            .await
+            .ok()?
+            .ok()?;
+        if resp.status() != StatusCode::OK {
+            return None;
+        }
+        let bytes = resp.into_body().collect().await.ok()?.to_bytes();
+        serde_json::from_slice(&bytes).ok()
     }
 
     pub async fn post_json<Req: Serialize, Resp: DeserializeOwned>(

@@ -10,6 +10,12 @@ Run `sophie --help` or `sophie <command> --help` for built-in usage output.
 
 - [Conventions & Environment Variables](#conventions--environment-variables)
 - [Global Flags](#global-flags)
+- **Setup, Diagnostics & Lifecycle**
+  - [`sophie init`](#sophie-init)
+  - [`sophie service`](#sophie-service)
+  - [`sophie watch`](#sophie-watch)
+  - [`sophie doctor`](#sophie-doctor)
+  - [`sophie upgrade`](#sophie-upgrade)
 - **Server & MCP**
   - [`sophie serve`](#sophie-serve)
   - [`sophie mcp`](#sophie-mcp)
@@ -64,6 +70,92 @@ Accepted before or after any subcommand.
 | `--url <URL>` | string | `http://127.0.0.1:47291` (`SOPHIE_URL`) | Base URL of the `sophie` HTTP + `/mcp` server. |
 | `--data-dir <PATH>` | path | `~/.local/share/sophie` (`SOPHIE_DATA_DIR`) | Directory storing the global `rodedb` database (`<dir>/sql`). Used by `serve` and local auto-start. |
 | `--no-autostart` | bool | `false` | Fail immediately if the server isn't reachable instead of spawning a background `sophie serve` process. Useful in CI or when managing `sophie.service` strictly via `systemd`. |
+
+---
+
+## `sophie init`
+
+One-command, idempotent local setup. Safe to run multiple times: if you install a new coding agent later, re-running `sophie init` registers only the newly detected harness and leaves every already-configured harness, service unit, and instruction file untouched.
+
+```sh
+# Preview what init will configure without modifying anything
+sophie init --dry-run
+
+# Install user service, register MCP in detected harnesses, and watch ~/code
+sophie init --watch ~/code
+
+# Register MCP only (skip user service and global instruction snippets)
+sophie init --no-service --no-instructions
+```
+
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--listen <ADDR>` | string | `127.0.0.1:47291` | Listen address written into a newly created user service unit. |
+| `--watch <PATH>` | path | *(none)* | Repeatable repo or parent workspace directory to persist in `watched_dirs` and harvest immediately. |
+| `--no-service` | bool | `false` | Skip installing/starting the persistent user service. |
+| `--no-mcp` | bool | `false` | Skip registering `sophie mcp` in detected harness configs. |
+| `--no-instructions` | bool | `false` | Skip appending global agent instruction snippets (`CLAUDE.md` / `AGENTS.md` / `GEMINI.md`). |
+| `--dry-run` | bool | `false` | Preview all actions without modifying any files or services. |
+| `--json` | bool | `false` | Print machine-readable JSON report. |
+
+---
+
+## `sophie service`
+
+Manages the persistent user service (`systemd --user` on Linux at `~/.config/systemd/user/sophie.service`, `launchd` on macOS at `~/Library/LaunchAgents/dev.sophie.server.plist`).
+
+```sh
+sophie service install            # install & start (never overwrites existing unit unless --force)
+sophie service status             # check installed/enabled/active state
+sophie service restart            # restart background daemon
+sophie service uninstall          # stop, disable, and remove unit file
+```
+
+---
+
+## `sophie watch`
+
+Manages persisted workspace or repository directories stored in `sophie`'s `watched_dirs` table. `sophie serve` and `sophie harvest --all` automatically include every persisted watched directory (scanning 1 level deep if a path is a parent workspace folder).
+
+```sh
+sophie watch add ~/code           # persist ~/code and run an immediate harvest sweep
+sophie watch list                 # show persisted watched directories
+sophie watch remove ~/code        # stop watching ~/code
+```
+
+---
+
+## `sophie doctor`
+
+Read-only diagnostic check covering server reachability and version, user service state, MCP registration status across all 6 supported harnesses, auto-detected local session stores and watermark counts, `gh` CLI auth status, watched directories, store disk size, and flywheel stats.
+
+```sh
+sophie doctor
+sophie doctor --json
+```
+
+---
+
+## `sophie upgrade`
+
+Checks for or installs a newer `sophie` release from GitHub Releases (verifying SHA-256 and optional build attestation via `install.sh`), and automatically restarts the installed user service afterwards.
+
+```sh
+sophie upgrade --check            # check if a newer release is available
+sophie upgrade                    # upgrade to latest release + restart service
+sophie upgrade --version v0.2.0   # install a specific tag
+sophie upgrade --from-source      # build & install via `cargo install --git`
+```
+
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--version <TAG>` | string | latest | Specific release tag (e.g., `v0.2.0`). |
+| `--install-dir <DIR>` | path | current binary dir / `~/.local/bin` | Destination directory for the upgraded binary (`SOPHIE_INSTALL_DIR`). |
+| `--check` | bool | `false` | Only check whether a newer release exists. |
+| `--from-source` | bool | `false` | Install from GitHub source with `cargo install --git`. |
+| `--verify <MODE>` | string | `auto` | Build attestation verification mode (`auto`, `1`, or `0`). |
+| `--force` | bool | `false` | Reinstall even if the target version is already installed. |
+| `--no-restart` | bool | `false` | Skip restarting the installed user service after upgrading. |
 
 ---
 

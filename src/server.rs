@@ -11,7 +11,7 @@ use crate::client::SophieClient;
 use crate::handlers;
 use crate::harvest::sessions::SessionPaths;
 use crate::harvest::{
-    HarvestOptions, discover_git_repos, fetch_tracked_repo_roots, harvest_repo,
+    HarvestOptions, discover_git_repos, fetch_tracked_repo_roots, fetch_watched_dirs, harvest_repo,
 };
 
 const BEBOX_TOML_TEMPLATE: &str = include_str!("../config/bebox.toml");
@@ -96,7 +96,8 @@ pub fn build_cartridge(data_dir: &Path, listen: &str) -> Result<Cartridge, Strin
 
     let config_toml = BEBOX_TOML_TEMPLATE
         .replace("__SOPHIE_LISTEN__", listen)
-        .replace("__SOPHIE_SQL_DIR__", &sql_dir_str);
+        .replace("__SOPHIE_SQL_DIR__", &sql_dir_str)
+        .replace("__SOPHIE_VERSION__", env!("CARGO_PKG_VERSION"));
 
     let mut modules = BTreeMap::new();
     modules.insert("schema.sql".to_string(), SCHEMA_SQL.as_bytes().to_vec());
@@ -211,7 +212,8 @@ fn spawn_background_harvester(
 
 async fn run_background_sweep(client: &SophieClient, opts: &ServerOptions) {
     let tracked = fetch_tracked_repo_roots(client).await;
-    let watch_dirs = opts.watch_dirs.clone();
+    let mut watch_dirs = fetch_watched_dirs(client).await;
+    watch_dirs.extend(opts.watch_dirs.iter().cloned());
     let explicit_sessions = opts.session_paths.clone();
 
     let repos = tokio::task::spawn_blocking(move || {

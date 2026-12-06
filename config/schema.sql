@@ -8,6 +8,11 @@ CREATE TABLE IF NOT EXISTS repos (
     updated_at INT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS watched_dirs (
+    path TEXT PRIMARY KEY,
+    created_at INT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS watermarks (
     key TEXT PRIMARY KEY,
     cursor TEXT NOT NULL,

@@ -93,7 +93,7 @@ pub async fn run_stdio_bridge(
                             "name": "sophie",
                             "version": env!("CARGO_PKG_VERSION")
                         },
-                        "instructions": "3-tier institutional engineering memory (L0 hot lessons -> L1 raw-event scent -> L2 lossless search & read-only SQL) backed by bebox + rodedb, with MCP-native Ephemeral CoW Branches (branch_create, batched branch_call, branch_diff, branch_rm)."
+                        "instructions": "3-tier institutional engineering memory (L0 hot cache -> L1 high-scent index -> L2 lossless event log) and self-improving flywheel backed by bebox + rodedb. Call sophie_recall before editing unfamiliar or sensitive files for L0 rules/dead-ends plus L1 raw-event scent pointers; drill down into L2 history with sophie_search or read-only sophie_sql. Record zero-hop invariants, PR decisions, and dead-ends with sophie_learn (PR decisions trump earlier session brainstorms), harden recurring pitfalls into tests/CI/scripts with sophie_codify, and rate recalled lessons with sophie_feedback. Use branch_create + batched branch_call + branch_diff + branch_rm to dry-run speculative retro passes without mutating main."
                     }
                 })
             }

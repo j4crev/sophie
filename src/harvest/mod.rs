@@ -16,7 +16,8 @@ use crate::harvest::sessions::{
 };
 use crate::types::{
     HarvestBatchRequest, HarvestBatchResponse, RawEventInput, RepoMeta, SqlQueryRequest,
-    SqlQueryResponse, WatermarkGetRequest, WatermarkResponse, WatermarkSetRequest,
+    SqlQueryResponse, WatchListResponse, WatermarkGetRequest, WatermarkResponse,
+    WatermarkSetRequest,
 };
 
 #[derive(Debug, Clone)]
@@ -100,6 +101,17 @@ fn collect_git_repos_from_path(path: &Path, scan_children_if_parent: bool, out: 
         {
             out.insert(canon);
         }
+    }
+}
+
+/// Queries the running sophie server for all persisted `watched_dirs` paths.
+pub async fn fetch_watched_dirs(client: &SophieClient) -> Vec<PathBuf> {
+    let resp: Result<WatchListResponse, String> = client
+        .post_json("/v1/watch/list", &serde_json::json!({}))
+        .await;
+    match resp {
+        Ok(r) => r.dirs.into_iter().map(|d| PathBuf::from(d.path)).collect(),
+        Err(_) => Vec::new(),
     }
 }
 

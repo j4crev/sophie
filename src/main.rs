@@ -2,19 +2,25 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use sophie::client::SophieClient;
+use sophie::doctor;
 use sophie::harvest::sessions::SessionPaths;
 use sophie::harvest::{
-    HarvestOptions, discover_git_repos, fetch_tracked_repo_roots, harvest_repo, resolve_repo_meta,
+    HarvestOptions, discover_git_repos, fetch_tracked_repo_roots, fetch_watched_dirs, harvest_repo,
+    resolve_repo_meta,
 };
+use sophie::init::{self, HarnessState, InitOptions};
 use sophie::server::{
     self, DEFAULT_HARVEST_INTERVAL_SECS, DEFAULT_LISTEN, ServerOptions, default_data_dir,
 };
+use sophie::service;
 use sophie::types::{
     CodifyRequest, CodifyResponse, FeedbackRequest, FeedbackResponse, LearnRequest, LearnResponse,
-    PendingRequest, PendingResponse, RecallRequest, RecallResponse, SearchRequest, SearchResponse,
-    SqlQueryRequest, SqlQueryResponse, StatusRequest, StatusResponse, SupersedeRequest,
-    SupersedeResponse, authority,
+    PendingRequest, PendingResponse, RecallRequest, RecallResponse, RegisterRepoResponse, RepoMeta,
+    SearchRequest, SearchResponse, SqlQueryRequest, SqlQueryResponse, StatusRequest,
+    StatusResponse, SupersedeRequest, SupersedeResponse, WatchListResponse, WatchMutateRequest,
+    WatchMutateResponse, authority,
 };
+use sophie::upgrade::{self, UpgradeOptions};
 
 #[derive(Parser)]
 #[command(
@@ -40,7 +46,145 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum ServiceAction {
+    /// Install and enable the persistent user service (`systemd --user` on Linux, `launchd` on macOS).
+    Install {
+        /// Listen address (`host:port`).
+        #[arg(long, default_value = DEFAULT_LISTEN)]
+        listen: String,
+        /// Overwrite an existing unit/plist file if already present.
+        #[arg(long)]
+        force: bool,
+        /// Show what would be written without modifying anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop, disable, and remove the persistent user service.
+    Uninstall {
+        /// Show what would be removed without modifying anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restart the installed user service.
+    Restart {
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show user service installation and runtime status.
+    Status {
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum WatchAction {
+    /// Persist a repo or parent workspace directory for automatic background harvesting.
+    Add {
+        /// Path to a git repository or parent workspace folder.
+        path: PathBuf,
+        /// Skip running an immediate harvest sweep over the newly watched directory.
+        #[arg(long)]
+        no_harvest: bool,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a directory from the persisted watch list.
+    Remove {
+        /// Directory path to stop watching.
+        path: PathBuf,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List persisted watched directories.
+    List {
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Commands {
+    /// One-command, idempotent setup: install background service and register `sophie mcp` in newly detected harnesses without touching already-configured ones.
+    Init {
+        /// Listen address for the installed background service.
+        #[arg(long, default_value = DEFAULT_LISTEN)]
+        listen: String,
+        /// Persist repo or parent workspace directories to watch and harvest immediately (repeatable).
+        #[arg(long = "watch")]
+        watch_dirs: Vec<PathBuf>,
+        /// Skip installing/starting the persistent user service.
+        #[arg(long)]
+        no_service: bool,
+        /// Skip registering `sophie mcp` in detected coding-agent harnesses.
+        #[arg(long)]
+        no_mcp: bool,
+        /// Skip appending global agent instruction snippets (`CLAUDE.md` / `AGENTS.md` / `GEMINI.md`).
+        #[arg(long)]
+        no_instructions: bool,
+        /// Preview all changes without modifying any files or services.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Manage the persistent user service (`systemd --user` / `launchd`).
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+
+    /// Manage persisted watched directories for automatic background harvesting.
+    Watch {
+        #[command(subcommand)]
+        action: WatchAction,
+    },
+
+    /// Diagnose server health, MCP harness registrations, session sources, and store metrics.
+    Doctor {
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Upgrade `sophie` to the latest GitHub Release (and restart the user service if installed).
+    Upgrade {
+        /// Target release tag (e.g. `v0.2.0`; defaults to latest).
+        #[arg(long)]
+        version: Option<String>,
+        /// Directory where the upgraded `sophie` binary will be installed.
+        #[arg(long)]
+        install_dir: Option<PathBuf>,
+        /// Check for updates without downloading or installing anything.
+        #[arg(long)]
+        check: bool,
+        /// Build and install from GitHub source with `cargo install --git`.
+        #[arg(long)]
+        from_source: bool,
+        /// Attestation verification mode passed to `install.sh` (`auto`, `1`, or `0`).
+        #[arg(long)]
+        verify: Option<String>,
+        /// Reinstall even if the target version is already installed.
+        #[arg(long)]
+        force: bool,
+        /// Do not restart the installed user service after upgrading.
+        #[arg(long)]
+        no_restart: bool,
+    },
+
     /// Run the embedded `bebox` (`rodedb` + native `/mcp`) server.
     Serve {
         /// Listen address (`host:port`).
@@ -291,6 +435,232 @@ async fn run(
     autostart: bool,
 ) -> Result<(), String> {
     match command {
+        Commands::Init {
+            listen,
+            watch_dirs,
+            no_service,
+            no_mcp,
+            no_instructions,
+            dry_run,
+            json,
+        } => {
+            let client = SophieClient::new(url, data_dir.clone(), autostart);
+            let report = init::run_init(
+                &client,
+                &data_dir,
+                InitOptions {
+                    listen,
+                    watch_dirs,
+                    install_service: !no_service,
+                    configure_mcp: !no_mcp,
+                    configure_instructions: !no_instructions,
+                    dry_run,
+                },
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                print_init_report(&report);
+            }
+            Ok(())
+        }
+        Commands::Service { action } => match action {
+            ServiceAction::Install {
+                listen,
+                force,
+                dry_run,
+                json,
+            } => {
+                let rep = service::install_service(&listen, &data_dir, force, dry_run)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                } else {
+                    println!("{}", rep.message);
+                }
+                Ok(())
+            }
+            ServiceAction::Uninstall { dry_run, json } => {
+                let rep = service::uninstall_service(dry_run)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                } else {
+                    println!("{}", rep.message);
+                }
+                Ok(())
+            }
+            ServiceAction::Restart { json } => {
+                let rep = service::restart_service()?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                } else {
+                    println!("{}", rep.message);
+                }
+                Ok(())
+            }
+            ServiceAction::Status { json } => {
+                let st = service::service_status();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&st).unwrap());
+                } else {
+                    println!("sophie service ({}): {}", st.manager, st.detail);
+                    if let Some(p) = &st.unit_path {
+                        println!("  unit: {p}");
+                    }
+                }
+                Ok(())
+            }
+        },
+        Commands::Watch { action } => {
+            let client = SophieClient::new(url, data_dir, autostart);
+            match action {
+                WatchAction::Add {
+                    path,
+                    no_harvest,
+                    json,
+                } => {
+                    let canon = std::fs::canonicalize(&path)
+                        .map_err(|e| format!("cannot resolve `{}`: {e}", path.display()))?;
+                    if !canon.is_dir() {
+                        return Err(format!("`{}` is not a directory", canon.display()));
+                    }
+                    let path_str = canon.display().to_string();
+                    let resp: WatchMutateResponse = client
+                        .post_json("/v1/watch/add", &WatchMutateRequest { path: path_str.clone() })
+                        .await?;
+                    let mut harvested = 0usize;
+                    if !no_harvest {
+                        let scan_dir = canon.clone();
+                        let repos = tokio::task::spawn_blocking(move || {
+                            discover_git_repos(&[], &[scan_dir], None)
+                        })
+                        .await
+                        .unwrap_or_default();
+                        for repo_path in repos {
+                            if harvest_repo(
+                                &client,
+                                HarvestOptions {
+                                    repo_path,
+                                    include_git: true,
+                                    include_pr: true,
+                                    include_sessions: true,
+                                    limit: 50,
+                                    full: false,
+                                },
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                harvested += 1;
+                            }
+                        }
+                    }
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "path": resp.path,
+                                "changed": resp.changed,
+                                "harvested_repos": harvested,
+                            }))
+                            .unwrap()
+                        );
+                    } else if resp.changed {
+                        println!(
+                            "Watching `{}` (harvested {} repo{})",
+                            resp.path,
+                            harvested,
+                            if harvested == 1 { "" } else { "s" }
+                        );
+                    } else {
+                        println!("Already watching `{}`", resp.path);
+                    }
+                    Ok(())
+                }
+                WatchAction::Remove { path, json } => {
+                    let canon_str = std::fs::canonicalize(&path)
+                        .unwrap_or_else(|_| path.clone())
+                        .display()
+                        .to_string();
+                    let mut resp: WatchMutateResponse = client
+                        .post_json(
+                            "/v1/watch/remove",
+                            &WatchMutateRequest {
+                                path: canon_str.clone(),
+                            },
+                        )
+                        .await?;
+                    // Fall back to raw path if the directory was already deleted from disk.
+                    if !resp.changed && canon_str != path.display().to_string() {
+                        resp = client
+                            .post_json(
+                                "/v1/watch/remove",
+                                &WatchMutateRequest {
+                                    path: path.display().to_string(),
+                                },
+                            )
+                            .await?;
+                    }
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+                    } else if resp.changed {
+                        println!("Removed `{}` from watched directories", resp.path);
+                    } else {
+                        println!("`{}` was not in watched directories", resp.path);
+                    }
+                    Ok(())
+                }
+                WatchAction::List { json } => {
+                    let resp: WatchListResponse = client
+                        .post_json("/v1/watch/list", &serde_json::json!({}))
+                        .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+                    } else if resp.dirs.is_empty() {
+                        println!("No watched directories persisted (add one with `sophie watch add <dir>`).");
+                    } else {
+                        for d in &resp.dirs {
+                            let exists = Path::new(&d.path).is_dir();
+                            println!(
+                                "{}{}",
+                                d.path,
+                                if exists { "" } else { " (missing)" }
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+        Commands::Doctor { json } => {
+            let report = doctor::run_doctor(&url, &data_dir).await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                doctor::print_doctor(&report);
+            }
+            Ok(())
+        }
+        Commands::Upgrade {
+            version,
+            install_dir,
+            check,
+            from_source,
+            verify,
+            force,
+            no_restart,
+        } => {
+            upgrade::run_upgrade(UpgradeOptions {
+                version,
+                install_dir,
+                check,
+                from_source,
+                verify,
+                force,
+                restart_service: !no_restart,
+            })
+            .await
+        }
         Commands::Serve {
             listen,
             harvest_interval,
@@ -369,7 +739,7 @@ async fn run(
             let repo_id = if all {
                 None
             } else {
-                resolve_repo_arg(repo.as_deref())
+                resolve_and_register_cli_repo(&client, repo.as_deref()).await
             };
             let resp: RecallResponse = client
                 .post_json(
@@ -406,7 +776,7 @@ async fn run(
             let repo_id = if all {
                 None
             } else {
-                resolve_repo_arg(repo.as_deref())
+                resolve_and_register_cli_repo(&client, repo.as_deref()).await
             };
             let resp: SearchResponse = client
                 .post_json(
@@ -462,7 +832,7 @@ async fn run(
             let repo_id = if all {
                 None
             } else {
-                resolve_repo_arg(repo.as_deref())
+                resolve_and_register_cli_repo(&client, repo.as_deref()).await
             };
             let resp: PendingResponse = client
                 .post_json(
@@ -499,7 +869,7 @@ async fn run(
             let repo_id = if global {
                 None
             } else {
-                resolve_repo_arg(repo.as_deref())
+                resolve_and_register_cli_repo(&client, repo.as_deref()).await
             };
             let resp: LearnResponse = client
                 .post_json(
@@ -686,7 +1056,7 @@ async fn run_harvest(
 #[allow(clippy::too_many_arguments)]
 async fn run_harvest_all(
     client: &SophieClient,
-    watch_dirs: Vec<PathBuf>,
+    mut watch_dirs: Vec<PathBuf>,
     include_git: bool,
     include_pr: bool,
     include_sessions: bool,
@@ -696,6 +1066,7 @@ async fn run_harvest_all(
 ) -> Result<(), String> {
     client.ensure_running().await?;
     let tracked = fetch_tracked_repo_roots(client).await;
+    watch_dirs.extend(fetch_watched_dirs(client).await);
     let repos = tokio::task::spawn_blocking(move || {
         let session_paths = SessionPaths::detect();
         discover_git_repos(&tracked, &watch_dirs, Some(&session_paths))
@@ -771,6 +1142,85 @@ async fn run_harvest_all(
         );
     }
     Ok(())
+}
+
+/// Resolves `--repo` and, when it points to a local git repository on disk, auto-registers it
+/// with sophie (idle-safe no-op if already registered) so background harvesting tracks it.
+async fn resolve_and_register_cli_repo(
+    client: &SophieClient,
+    arg: Option<&str>,
+) -> Option<String> {
+    let local_meta: Option<RepoMeta> = match arg {
+        None => resolve_repo_meta(Path::new("."))
+            .ok()
+            .filter(|m| Path::new(&m.root_path).join(".git").exists()),
+        Some(raw) if raw.trim().is_empty() => return None,
+        Some(raw) => {
+            let p = Path::new(raw);
+            if p.exists() {
+                resolve_repo_meta(p)
+                    .ok()
+                    .filter(|m| Path::new(&m.root_path).join(".git").exists())
+            } else {
+                return Some(raw.trim().to_string());
+            }
+        }
+    };
+    if let Some(meta) = local_meta {
+        let _: Result<RegisterRepoResponse, String> =
+            client.post_json("/v1/repos/register", &meta).await;
+        return Some(meta.id);
+    }
+    resolve_repo_arg(arg)
+}
+
+fn print_init_report(report: &init::InitReport) {
+    println!(
+        "sophie init{} (binary: {})",
+        if report.dry_run { " [dry-run]" } else { "" },
+        report.binary
+    );
+    if let Some(svc) = &report.service {
+        println!("\nService:");
+        println!("  {}", svc.message);
+    }
+    if !report.harnesses.is_empty() {
+        println!("\nMCP Harnesses:");
+        for h in &report.harnesses {
+            let icon = match h.state {
+                HarnessState::Configured => "++",
+                HarnessState::AlreadyConfigured => "ok",
+                HarnessState::WouldConfigure => "->",
+                HarnessState::NotInstalled => "--",
+                HarnessState::InstalledUnconfigured => "!!",
+            };
+            println!("  [{icon}] {:12} {} ({})", h.name, h.detail, h.config_path);
+        }
+    }
+    if !report.instructions.is_empty() {
+        println!("\nAgent Instructions:");
+        for i in &report.instructions {
+            if i.state == HarnessState::NotInstalled {
+                continue;
+            }
+            let icon = match i.state {
+                HarnessState::Configured => "++",
+                HarnessState::AlreadyConfigured => "ok",
+                HarnessState::WouldConfigure => "->",
+                _ => "!!",
+            };
+            println!("  [{icon}] {:12} {} ({})", i.harness, i.detail, i.file_path);
+        }
+    }
+    if !report.watched_added.is_empty() {
+        println!("\nWatched Directories Added:");
+        for d in &report.watched_added {
+            println!("  [++] {d}");
+        }
+        if !report.dry_run {
+            println!("  harvested {} repo(s)", report.harvested_repos);
+        }
+    }
 }
 
 /// Resolves `--repo`: if omitted, detects from current directory; if a path exists on disk,

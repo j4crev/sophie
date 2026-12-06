@@ -37,7 +37,31 @@ max_batch_calls = 64
 path = "/health"
 method = "GET"
 auth = "none"
-respond = { status = 200, json = { ok = true, service = "sophie", version = "0.1.0" } }
+respond = { status = 200, json = { ok = true, service = "sophie", version = "__SOPHIE_VERSION__" } }
+
+[[route]]
+path = "/v1/repos/register"
+method = "POST"
+auth = "none"
+handler = "handlers/sophie.rs#register_repo"
+
+[[route]]
+path = "/v1/watch/list"
+method = "POST"
+auth = "none"
+handler = "handlers/sophie.rs#watch_list"
+
+[[route]]
+path = "/v1/watch/add"
+method = "POST"
+auth = "none"
+handler = "handlers/sophie.rs#watch_add"
+
+[[route]]
+path = "/v1/watch/remove"
+method = "POST"
+auth = "none"
+handler = "handlers/sophie.rs#watch_remove"
 
 [[route]]
 path = "/v1/watermarks/get"

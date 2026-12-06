@@ -14,8 +14,9 @@ use sophie::types::{
     CodifyRequest, CodifyResponse, FeedbackRequest, FeedbackResponse, HarvestBatchRequest,
     HarvestBatchResponse, LearnRequest, LearnResponse, PendingRequest, PendingResponse,
     RawEventInput, RecallRequest, RecallResponse, RepoMeta, SearchRequest, SearchResponse,
-    SqlQueryRequest, SqlQueryResponse, StatusRequest, StatusResponse, WatermarkGetRequest,
-    WatermarkResponse, WatermarkSetRequest, authority,
+    SqlQueryRequest, SqlQueryResponse, StatusRequest, StatusResponse, WatchListResponse,
+    WatchMutateRequest, WatchMutateResponse, WatermarkGetRequest, WatermarkResponse,
+    WatermarkSetRequest, authority,
 };
 
 fn free_local_addr() -> String {
@@ -744,6 +745,100 @@ async fn background_harvester_discovers_watch_dir_and_noop_is_idle_safe() {
     assert_eq!(
         updated_before, updated_after,
         "no-op harvest must not write to repos table while idle"
+    );
+
+    // Verify /health version matches crate version.
+    let health = client.health().await.expect("/health responds");
+    assert_eq!(
+        health["version"].as_str(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+
+    // Verify persistent watched_dirs add / list / idempotent re-add / remove.
+    let w_add: WatchMutateResponse = client
+        .post_json(
+            "/v1/watch/add",
+            &WatchMutateRequest {
+                path: workspace.display().to_string(),
+            },
+        )
+        .await
+        .expect("watch add");
+    assert!(w_add.changed);
+
+    let w_add_again: WatchMutateResponse = client
+        .post_json(
+            "/v1/watch/add",
+            &WatchMutateRequest {
+                path: workspace.display().to_string(),
+            },
+        )
+        .await
+        .expect("watch add idempotent");
+    assert!(!w_add_again.changed);
+
+    let w_list: WatchListResponse = client
+        .post_json("/v1/watch/list", &json!({}))
+        .await
+        .expect("watch list");
+    assert_eq!(w_list.dirs.len(), 1);
+    assert_eq!(w_list.dirs[0].path, workspace.display().to_string());
+
+    let w_rm: WatchMutateResponse = client
+        .post_json(
+            "/v1/watch/remove",
+            &WatchMutateRequest {
+                path: workspace.display().to_string(),
+            },
+        )
+        .await
+        .expect("watch remove");
+    assert!(w_rm.changed);
+
+    // Verify auto-registering a second local git repo on recall when passed as a directory path.
+    let second_repo = tmp.join("second-repo");
+    std::fs::create_dir_all(&second_repo).unwrap();
+    let init_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&second_repo)
+        .args(["init", "-b", "main"])
+        .output()
+        .expect("git init second repo");
+    assert!(init_out.status.success());
+
+    let _: RecallResponse = client
+        .post_json(
+            "/v1/recall",
+            &RecallRequest {
+                repo: Some(second_repo.display().to_string()),
+                query: None,
+                paths: vec![],
+                include_global: true,
+                include_codified: true,
+                limit: 5,
+                scent_limit: 0,
+            },
+        )
+        .await
+        .expect("recall with local repo path succeeds");
+
+    let tracked_after: SqlQueryResponse = client
+        .post_json(
+            "/v1/sql",
+            &SqlQueryRequest {
+                sql: "SELECT id FROM repos ORDER BY id ASC".to_string(),
+                max_rows: 10,
+            },
+        )
+        .await
+        .expect("query tracked repos");
+    assert!(
+        tracked_after
+            .rows
+            .iter()
+            .any(|r| r["id"].as_str() == Some("local/second-repo")),
+        "recall with local path must auto-register repo: {:?}",
+        tracked_after.rows
     );
 
     server_handle.abort();

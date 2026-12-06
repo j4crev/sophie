@@ -51,12 +51,22 @@ See [docs/architecture.md](docs/architecture.md) for the full schema, ranking mo
 
 ## Quick start
 
-### 1. Build and install
+### 1. Install and initialize
 
 ```sh
+# Install prebuilt binary (Linux/macOS)
+curl -fsSL https://raw.githubusercontent.com/j4crev/sophie/main/install.sh | sh
+
+# Or build from source
 cargo build --profile dist
 install -m 755 target/dist/sophie ~/.local/bin/sophie
+
+# One-command setup: install user service, register MCP in detected coding agents,
+# and optionally watch your workspace folder
+sophie init --watch ~/code
 ```
+
+`sophie init` is strictly additive and safe to re-run anytime—if you install a new coding agent later, running `sophie init` again registers the new harness while leaving already-configured harnesses untouched. Run `sophie doctor` anytime to verify your setup, or `sophie upgrade` to update to the latest release and restart the service.
 
 ### 2. Harvest a repository
 
@@ -110,9 +120,9 @@ sophie status --all
 - **Ephemeral CoW Branch tools:** `branch_create`, `branch_call` (single or batched), `branch_diff`, `branch_rm`
 
 **Recommended local setup:**
-1. Run `sophie serve` as a persistent user service (`systemd --user` / `launchd`). It automatically discovers and incrementally harvests all tracked repositories, local agent workspaces (Claude Code, Codex, Antigravity, OpenCode, T3 Code), and any `--watch` directories every 15 minutes (`--harvest-interval 0` disables)—no cron or custom editor hooks required.
-2. Register `sophie mcp` as an MCP server in your agent harness (e.g., `command: "sophie"`, `args: ["mcp"]`).
-3. Optionally pass `--watch <path>` (or set `SOPHIE_WATCH_DIRS`) on `sophie serve`—or run `sophie harvest --repo <path>` once per repo so `sophie` keeps it updated automatically.
+1. Run `sophie init` (optionally with `--watch <path>`). It installs and starts `sophie serve` as a persistent user service (`systemd --user` / `launchd`), registers `sophie mcp` in every newly-detected harness (Claude Code, Codex, Antigravity, OpenCode, Cursor, T3 Code) without touching already-configured ones, and appends a concise agent usage snippet.
+2. Add or remove watched folders live with `sophie watch add <dir>` / `sophie watch list` / `sophie watch remove <dir>`—no editing service files required. Any git repo touched by `sophie recall`/`learn`/`harvest` is also tracked automatically.
+3. Run `sophie doctor` anytime to check server health, MCP registrations, detected session stores, and flywheel metrics; run `sophie upgrade` to update and restart the service automatically.
 
 ## Documentation
 

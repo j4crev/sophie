@@ -2,7 +2,7 @@
 
 `sophie` is designed around two core principles:
 
-1. **The Bitter Lesson for agent memory:** Don't burn LLM calls doing lossy fact extraction at ingest time. Store an immutable, lossless SQL + full-text event log (`L2`), expose compact pointers (`L1`), and reserve curated memory (`L0`) for zero-hop invariants, dead-ends, and hardened code guardrails.
+1. **The bitter lesson for agent memory:** [ref](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory) Don't burn LLM calls doing lossy fact extraction at ingest time. Store an immutable, lossless SQL + full-text event log (`L2`), expose compact pointers (`L1`), and reserve curated memory (`L0`) for zero-hop invariants, dead-ends, and hardened code guardrails. sophie was already doing some of this, but appreciate the article for making it better!
 2. **One binary, strict internal boundary:** `sophie` ships as a single Rust executable combining deterministic local harvesters with an embedded [`bebox`](https://github.com/j4crev/bebox) + [`rodedb`](https://github.com/j4crev/rodedb) server—keeping the CLI client and embedded server decoupled over plain HTTP and MCP.
 
 ---
@@ -25,11 +25,6 @@
   │    with wait-free MVCC reads, ACID SSI writes & CoW BM25 FULLTEXT indexes │
   └───────────────────────────────────────────────────────────────────────────┘
 ```
-
-### Why embed `bebox-runtime`?
-- **Solves `rodedb`'s exclusive directory lock cleanly:** Multiple parallel agent sessions and worktrees can read and write concurrently without contending on `rodedb`'s single-process `LOCK` file.
-- **Slim SQL-only build:** Linking `bebox-core` and `bebox-runtime` with `default-features = false, features = ["sql"]` omits `dimedb-wasm`, `wasmtime`, `cranelift`, `rquickjs`, `oxc`, `tls`, and `cluster`.
-- **Local-first, remote-ready:** Because all CLI subcommands talk to `serve` strictly over HTTP, pointing `--url https://sophie.example.com` (or `SOPHIE_URL`) switches from a local daemon to a shared team server with zero code changes.
 
 ---
 

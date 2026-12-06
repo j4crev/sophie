@@ -5,18 +5,23 @@ use bebox_runtime::BeboxEngine;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::harvest::truncate_chars;
+use crate::harvest::{resolve_repo_meta, truncate_chars};
 use crate::types::{
     CodifyRequest, CodifyResponse, ConflictHint, EventScent, FeedbackRequest, FeedbackResponse,
     HarvestBatchRequest, HarvestBatchResponse, LearnRequest, LearnResponse, LessonView,
-    PendingRequest, PendingResponse, RawEventView, RecallRequest, RecallResponse, SearchRequest,
-    SearchResponse, SqlQueryRequest, SqlQueryResponse, StatusRequest, StatusResponse,
-    SupersedeRequest, SupersedeResponse, WatermarkGetRequest, WatermarkResponse,
-    WatermarkSetRequest, authority, build_search_text, deterministic_id, path_match_score,
-    sanitize_fts_query, validate_readonly_sql,
+    PendingRequest, PendingResponse, RawEventView, RecallRequest, RecallResponse,
+    RegisterRepoResponse, RepoMeta, SearchRequest, SearchResponse, SqlQueryRequest,
+    SqlQueryResponse, StatusRequest, StatusResponse, SupersedeRequest, SupersedeResponse,
+    WatchDirEntry, WatchListResponse, WatchMutateRequest, WatchMutateResponse, WatermarkGetRequest,
+    WatermarkResponse, WatermarkSetRequest, authority, build_search_text, deterministic_id,
+    path_match_score, sanitize_fts_query, validate_readonly_sql,
 };
 
 pub fn register_all(engine: &BeboxEngine) {
+    engine.native.register("handlers/sophie.rs#register_repo", register_repo);
+    engine.native.register("handlers/sophie.rs#watch_list", watch_list);
+    engine.native.register("handlers/sophie.rs#watch_add", watch_add);
+    engine.native.register("handlers/sophie.rs#watch_remove", watch_remove);
     engine.native.register("handlers/sophie.rs#get_watermark", get_watermark);
     engine.native.register("handlers/sophie.rs#set_watermark", set_watermark);
     engine.native.register("handlers/sophie.rs#ingest_harvest", ingest_harvest);
@@ -131,6 +136,160 @@ fn row_to_lesson(row: &Value) -> LessonView {
         last_recalled_at: col_i64(row, "last_recalled_at"),
         score: col_f64(row, "score"),
     }
+}
+
+fn upsert_repo_if_changed(repo: &RepoMeta, host: &dyn BoxHost) -> Result<bool, String> {
+    let unchanged = host
+        .sql_query(
+            "SELECT root_path, remote_url FROM repos WHERE id = $1 LIMIT 1",
+            &[Value::String(repo.id.clone())],
+        )
+        .ok()
+        .and_then(|v| rows_from(&v).first().cloned())
+        .is_some_and(|row| {
+            col_str(&row, "root_path") == repo.root_path
+                && col_str(&row, "remote_url") == repo.remote_url
+        });
+    if unchanged {
+        return Ok(false);
+    }
+    let now = host.now_ms() as i64;
+    host.sql_exec(
+        "INSERT INTO repos (id, root_path, remote_url, updated_at)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (id) DO UPDATE SET
+           root_path = excluded.root_path,
+           remote_url = excluded.remote_url,
+           updated_at = excluded.updated_at",
+        &[
+            Value::String(repo.id.clone()),
+            Value::String(repo.root_path.clone()),
+            Value::String(repo.remote_url.clone()),
+            json!(now),
+        ],
+    )?;
+    Ok(true)
+}
+
+fn normalize_and_register_repo(raw_repo: Option<&str>, host: &dyn BoxHost) -> Option<String> {
+    let raw = raw_repo?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = std::path::Path::new(raw);
+    if path.is_dir()
+        && let Ok(meta) = resolve_repo_meta(path)
+    {
+        let _ = upsert_repo_if_changed(&meta, host);
+        return Some(meta.id);
+    }
+    Some(raw.to_string())
+}
+
+pub fn register_repo(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
+    let repo: RepoMeta = match parse_body(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if repo.id.trim().is_empty() {
+        return err_400("repo `id` must not be empty");
+    }
+    match upsert_repo_if_changed(&repo, host) {
+        Ok(changed) => HandlerResponse::json(200, json!(RegisterRepoResponse { repo, changed })),
+        Err(e) => err_500(e),
+    }
+}
+
+pub fn watch_list(_req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
+    let res = match host.sql_query(
+        "SELECT path, created_at FROM watched_dirs ORDER BY path ASC",
+        &[],
+    ) {
+        Ok(v) => v,
+        Err(e) => return err_500(e),
+    };
+    let dirs = rows_from(&res)
+        .iter()
+        .map(|row| WatchDirEntry {
+            path: col_str(row, "path"),
+            created_at: col_i64(row, "created_at"),
+        })
+        .collect();
+    HandlerResponse::json(200, json!(WatchListResponse { dirs }))
+}
+
+pub fn watch_add(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
+    let input: WatchMutateRequest = match parse_body(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let path = input.path.trim().to_string();
+    if path.is_empty() {
+        return err_400("`path` must not be empty");
+    }
+    let already_exists = host
+        .sql_query(
+            "SELECT path FROM watched_dirs WHERE path = $1 LIMIT 1",
+            &[Value::String(path.clone())],
+        )
+        .map(|v| !rows_from(&v).is_empty())
+        .unwrap_or(false);
+    if already_exists {
+        return HandlerResponse::json(
+            200,
+            json!(WatchMutateResponse {
+                path,
+                changed: false,
+            }),
+        );
+    }
+    let now = host.now_ms() as i64;
+    if let Err(e) = host.sql_exec(
+        "INSERT INTO watched_dirs (path, created_at) VALUES ($1, $2)",
+        &[Value::String(path.clone()), json!(now)],
+    ) {
+        return err_500(e);
+    }
+    HandlerResponse::json(
+        200,
+        json!(WatchMutateResponse {
+            path,
+            changed: true,
+        }),
+    )
+}
+
+pub fn watch_remove(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
+    let input: WatchMutateRequest = match parse_body(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let path = input.path.trim().to_string();
+    if path.is_empty() {
+        return err_400("`path` must not be empty");
+    }
+    let existed = host
+        .sql_query(
+            "SELECT path FROM watched_dirs WHERE path = $1 LIMIT 1",
+            &[Value::String(path.clone())],
+        )
+        .map(|v| !rows_from(&v).is_empty())
+        .unwrap_or(false);
+    if existed
+        && let Err(e) = host.sql_exec(
+            "DELETE FROM watched_dirs WHERE path = $1",
+            &[Value::String(path.clone())],
+        )
+    {
+        return err_500(e);
+    }
+    HandlerResponse::json(
+        200,
+        json!(WatchMutateResponse {
+            path,
+            changed: existed,
+        }),
+    )
 }
 
 pub fn get_watermark(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
@@ -323,10 +482,11 @@ pub fn ingest_harvest(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerRespon
 }
 
 pub fn recall(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
-    let input: RecallRequest = match parse_body(req) {
+    let mut input: RecallRequest = match parse_body(req) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    input.repo = normalize_and_register_repo(input.repo.as_deref(), host);
     let limit = input.limit.clamp(1, 100);
     let sanitized_query = input
         .query
@@ -703,10 +863,11 @@ fn search_raw_events_internal(
 }
 
 pub fn search(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
-    let input: SearchRequest = match parse_body(req) {
+    let mut input: SearchRequest = match parse_body(req) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    input.repo = normalize_and_register_repo(input.repo.as_deref(), host);
     let limit = input.limit.clamp(1, 100);
     let sanitized_query = input
         .query
@@ -766,10 +927,11 @@ pub fn sql_query(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
 }
 
 pub fn pending(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
-    let input: PendingRequest = match parse_body(req) {
+    let mut input: PendingRequest = match parse_body(req) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    input.repo = normalize_and_register_repo(input.repo.as_deref(), host);
     let limit = input.limit.clamp(1, 200) as i64;
 
     let res = match (&input.repo, &input.source_kind) {
@@ -884,10 +1046,11 @@ fn detect_pr_session_conflicts(events: &[RawEventView]) -> Vec<ConflictHint> {
 }
 
 pub fn learn(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
-    let input: LearnRequest = match parse_body(req) {
+    let mut input: LearnRequest = match parse_body(req) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    input.repo = normalize_and_register_repo(input.repo.as_deref(), host);
 
     let title = input.title.trim();
     let body = input.body.trim();
@@ -1141,10 +1304,11 @@ pub fn feedback(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
 }
 
 pub fn status(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
-    let input: StatusRequest = match parse_body(req) {
+    let mut input: StatusRequest = match parse_body(req) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    input.repo = normalize_and_register_repo(input.repo.as_deref(), host);
 
     let count_sql = |sql: &str, params: &[Value]| -> i64 {
         host.sql_query(sql, params)

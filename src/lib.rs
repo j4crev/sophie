@@ -1,6 +1,10 @@
 pub mod client;
+pub mod doctor;
 pub mod handlers;
 pub mod harvest;
+pub mod init;
 pub mod mcp_stdio;
 pub mod server;
+pub mod service;
 pub mod types;
+pub mod upgrade;
