@@ -1,0 +1,115 @@
+# Architecture
+
+`sophie` is designed around two core principles:
+
+1. **The Bitter Lesson for agent memory:** Don't burn LLM calls doing lossy fact extraction at ingest time. Store an immutable, lossless SQL + full-text event log (`L2`), expose compact pointers (`L1`), and reserve curated memory (`L0`) for zero-hop invariants, dead-ends, and hardened code guardrails.
+2. **One binary, strict internal boundary:** `sophie` ships as a single Rust executable combining deterministic local harvesters with an embedded [`bebox`](https://github.com/j4crev/bebox) + [`rodedb`](https://github.com/j4crev/rodedb) server—keeping the CLI client and embedded server decoupled over plain HTTP and MCP.
+
+---
+
+## Process & Runtime Model
+
+```text
+  sophie harvest / recall / search / sql / learn     MCP clients (T3 Code, Claude, Codex)
+                        │                                            │
+                        │ HTTP JSON (/v1/*)                          │ stdio (`sophie mcp`)
+                        │ (auto-starts local `serve` if down)        │ or HTTP `/mcp`
+                        ▼                                            ▼
+  ┌───────────────────────────────────────────────────────────────────────────┐
+  │  sophie serve  (bebox-runtime, `default-features = false, features=["sql"]`)
+  │                                                                           │
+  │  • Embedded Cartridge (`config/bebox.toml` + `config/schema.sql`)         │
+  │  • Tier 2 Native Rust Handlers (`src/handlers.rs`, ~50 ns dispatch)       │
+  │  • Native Streamable HTTP `/mcp` + `[branches.mcp]` CoW Branches          │
+  │  • Single-owner global `rodedb` store (`~/.local/share/sophie/sql`)       │
+  │    with wait-free MVCC reads, ACID SSI writes & CoW BM25 FULLTEXT indexes │
+  └───────────────────────────────────────────────────────────────────────────┘
+```
+
+### Why embed `bebox-runtime`?
+- **Solves `rodedb`'s exclusive directory lock cleanly:** Multiple parallel agent sessions and worktrees can read and write concurrently without contending on `rodedb`'s single-process `LOCK` file.
+- **Slim SQL-only build:** Linking `bebox-core` and `bebox-runtime` with `default-features = false, features = ["sql"]` omits `dimedb-wasm`, `wasmtime`, `cranelift`, `rquickjs`, `oxc`, `tls`, and `cluster`.
+- **Local-first, remote-ready:** Because all CLI subcommands talk to `serve` strictly over HTTP, pointing `--url https://sophie.example.com` (or `SOPHIE_URL`) switches from a local daemon to a shared team server with zero code changes.
+
+---
+
+## Three-Tier Memory Hierarchy (L0 → L1 → L2)
+
+| Tier | Table / Surface | Hop Cost | Purpose |
+| :--- | :--- | :---: | :--- |
+| **L0 — Hot Cache** | `lessons` (`sophie recall`) | **0–1 hop** | High-leverage rules, pitfalls, `dead_end`s, and `CODIFIED` guardrails scoped by repo/global and file globs. Sized and ranked by path match, BM25 relevance, authority, net helpfulness votes, and access frequency (`recall_count`). |
+| **L1 — High-Scent Index** | `related_events` returned inside `sophie recall` | **1 hop** | Compact pointers (`id`, `source_kind`, `authority`, `title`, `paths`, `durable_ref`, `snippet`) into matching `raw_events` across all statuses (`pending`, `processed`, `archived`). Tells an agent *where* to look without flooding context. |
+| **L2 — Lossless Event Log** | `raw_events` (`sophie search`, `sophie sql`) | **1–2 hops** | Complete verbatim history of harvested PR descriptions/reviews, git commits, and T3 Code session messages—queried dynamically at query time via BM25 or read-only SQL. |
+
+### Why keep L0 when L2 exists?
+Raw event logs scale with model intelligence when an agent *knows* to search for something, but L0 solves two things raw logs cannot:
+1. **Unknown unknowns (zero-hop warnings):** Stopping an agent from tripping on a subtle invariant or retrying a known `dead_end` before it touches a file.
+2. **Hardening into code (`sophie codify`):** Tracking which lessons have graduated from soft memory into deterministic repo guardrails (`test`, `script`, `ci`, `skill`, `doc`).
+
+---
+
+## Truth Precedence & Conflict Hints
+
+Every raw event and distilled lesson carries an explicit numeric `authority` tier (lower wins):
+
+| Authority | Source | Role |
+| :---: | :--- | :--- |
+| **0** | `manual` | Explicit user-authored rules or global conventions |
+| **1** | `pr_description`, `pr_review` | **Highest harvested truth** — final merged decisions and human code-review feedback |
+| **2** | `git_commit` | All commits (`feat`, `fix`, `chore`, `refactor`, `revert`, `docs`, `test`, etc.) |
+| **3** | `session_steer`, `session_message` | Lowest authority — rich *why* and friction, superseded whenever contradicted by a PR |
+
+- **`pending` ordering & conflict hints:** `sophie pending` orders unprocessed events by `authority ASC, occurred_at DESC` and automatically cross-checks Authority-1 PR events against Authority-3 session steers. Whenever they share a non-default branch or overlap on file paths, `sophie` emits an explicit `ConflictHint` reminding the agent to prefer the PR decision over earlier session brainstorming.
+- **Supersession:** `sophie learn --supersedes <old_id>` or `sophie supersede <old_id> <new_id>` retires older lessons (`status = 'superseded'`), immediately excluding them from `sophie recall`.
+- **Self-contained memory:** Lessons never depend on ephemeral local T3 thread IDs (which disappear when threads are pruned or when moving machines). They store self-contained text plus optional durable git commit SHAs or PR URLs.
+
+---
+
+## Deterministic Harvesters (`src/harvest/`)
+
+All harvesters are 100% deterministic, zero-LLM, and **watermarked** in the `watermarks` table so repeat runs only fetch deltas:
+
+1. **GitHub PRs & reviews (`github.rs`):** Queries `gh pr list` and `gh api repos/{owner}/{repo}/pulls/{num}/comments` for PR descriptions, top-level reviews, issue comments, and file-scoped inline review comments. Filters out bot PRs/comments (`dependabot`, `renovate`, `github-actions`, `*[bot]`) and trivial one-word approvals (`LGTM`, `+1`).
+2. **All Git commits (`git.rs`):** Walks `watermark..HEAD` (`--no-merges --name-only`) capturing commit subjects, bodies, touched paths, and signal classification (`revert`, `fix`, `chore`, `refactor`, `perf`, `test`, `docs`, `feat`, `commit`).
+3. **T3 Code unified sessions (`t3.rs`):** Opens `~/.t3/userdata/statev2.sqlite` strictly read-only (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`), covering every provider running inside T3 Code (Antigravity, Claude Code, Codex regardless of OAuth vs. API auth).
+   - Strips harness wrapper tags and ignores automated PR-watch wakeup notifications.
+   - Maps multi-folder workspace projects cleanly to the target repository.
+   - Extracts only repo-relative paths.
+   - **Lossless split:** Messages matching steer heuristics enter `status = 'pending'` (`session_steer`); all other substantive messages enter `status = 'archived'` (`session_message`) so they stay out of `pending` while remaining searchable in L2.
+
+---
+
+## Storage Schema (`config/schema.sql`)
+
+Stored in a single global `rodedb` database (`~/.local/share/sophie/sql`) with online additive DDL evolution on startup:
+
+- **`repos`:** Tracked repositories (`id`, `root_path`, `remote_url`, `updated_at`).
+- **`watermarks`:** Per-source incremental cursors (`git:<repo>`, `gh_pr:<repo>`, `t3:<repo>`).
+- **`raw_events`:** Harvested L2 event log with composite index `(repo_id, status, authority, occurred_at DESC)` and `FULLTEXT` BM25 index on `search_text`.
+- **`lessons`:** L0 distilled rules and `dead_end`s with repo/scope indexes, `FULLTEXT` BM25 index on `search_text`, `superseded_by`, `codified_{kind,path,commit}`, `helpful_count`/`harmful_count`, and `recall_count`/`last_recalled_at`.
+
+### L0 Recall Scoring (`src/handlers.rs`)
+`sophie recall` combines:
+- `rodedb` `BM25(search_text, $query)` relevance (with substring fallback)
+- Surgical path matching (`exact file` > `glob/prefix` > `same parent directory`, with penalty for unrelated path-scoped rules)
+- Authority tier weight (`manual` > `pr` > `git_commit` > `session`)
+- Net helpfulness votes (`helpful_count - 2 * harmful_count`)
+- Codified & `dead_end` boosts + logarithmic access-frequency hotness (`ln_1p(recall_count)`)
+
+---
+
+## Read-Only SQL Guardrails (`sophie_sql`)
+
+`sophie sql` / `sophie_sql` lets frontier models run ad-hoc SQL (including `WHERE search_text MATCH '...'` and `BM25(...)`) directly over `rodedb`. Before execution, `validate_readonly_sql` (`src/types.rs`) lexes the query outside string literals and comments to enforce:
+- Single statement only (rejects chained `;` statements)
+- Must begin with `SELECT`, `WITH`, or `EXPLAIN`
+- Rejects all write/DDL/transaction keywords (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, `TRUNCATE`, `REPLACE`, `BEGIN`, `COMMIT`, `ROLLBACK`, etc.)
+- Clamps output to `max_rows` (default `100`, hard cap `500`) to protect agent context windows
+
+---
+
+## MCP Transport & Ephemeral CoW Branches
+
+- **Native `/mcp` (`bebox`):** Serves Streamable HTTP MCP (`2026-07-28`) with JSON Schema validation on every tool.
+- **Stdio bridge (`sophie mcp`, `src/mcp_stdio.rs`):** Accepts standard MCP clients (`2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`, `2026-07-28`) over stdin/stdout and forwards `tools/list` and `tools/call` to `sophie serve`'s `/mcp` endpoint.
+- **Ephemeral CoW Branches (`[branches.mcp]`):** Enabled with `allow_cartridge = false`, `default_outbound = "block"`, and `max_batch_calls = 64`. Agents can call `branch_create`, run a multi-step speculative retro (`sophie_learn` + `sophie_codify` + `sophie_recall`) in one batched `branch_call`, inspect `branch_diff`, and clean up with `branch_rm`—leaving main's `rodedb` store completely untouched.

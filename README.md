@@ -1,45 +1,88 @@
 # sophie
 
-A single-binary, zero-API-key **engineering flywheel CLI & MCP server** built in Rust on top of `bebox` and `rodedb`.
+`sophie` is a single-binary, zero-API-key **engineering flywheel CLI and MCP server** written in Rust on top of [`bebox`](https://github.com/j4crev/bebox) and [`rodedb`](https://github.com/j4crev/rodedb).
 
-`sophie` harvests human decisions, PR reviews, git commits, and local T3 Code session steers into a global `rodedb` database (with built-in BM25 full-text search) and serves them over HTTP and native Streamable HTTP `/mcp` so coding agents stop making the same mistakes twice—and progressively harden lessons into tests, scripts, CI checks, and skills.
+Every PR review, git commit, and human steer in your coding-agent sessions becomes searchable institutional memory—so your agents stop repeating the same mistakes and progressively harden fixes into tests, scripts, CI checks, and skills.
 
-## Core Design
+## The basics
 
-- **3-tier memory hierarchy (L0 → L1 → L2):**
-  - **L0 (Hot Cache):** Distilled zero-hop `lessons`, `dead_end`s, and `CODIFIED` guardrails ranked by path match, BM25 relevance, authority, helpfulness, and access frequency (`recall_count`).
-  - **L1 (High-Scent Index):** Compact matching `raw_events` pointers returned alongside `sophie recall` so agents can drill down in one hop instead of giving up.
-  - **L2 (Lossless Event Log):** All harvested PRs, git commits, and T3 Code session messages (`pending`, `processed`, and `archived`) searchable directly at query time via `sophie search` (BM25) and strictly read-only `sophie sql` (`SELECT`/`WITH`/`EXPLAIN` over `rodedb`).
-- **Zero API keys in the binary:** Deterministic Rust handles all harvesting, deduplication, authority ordering, conflict hints, and BM25/SQL retrieval. Your existing coding agent (running in T3 Code on your subscription) does the thinking—distilling zero-hop invariants, writing tests/scripts/CI/skills, and calling `sophie_learn` / `sophie_codify`.
-- **Single binary (`sophie`):** Embeds `bebox-runtime` (`features = ["sql"]`, zero Wasm/JS deps) with `rodedb` and native `/mcp`. Running any CLI command automatically starts `sophie serve` on `127.0.0.1:47291` if it isn't already running, or point `--url` at a remote `sophie serve` instance.
-- **Explicit Truth Precedence:**
-  1. **PR descriptions & human review comments** (`authority = 1`) — trump conflicting session brainstorms.
-  2. **All git commits** (`authority = 2`) — including `chore`, `fix`, `refactor`, `revert`, etc.
-  3. **Local T3 Code session messages & steers** (`authority = 3`) — harvested read-only and losslessly from `~/.t3/userdata/statev2.sqlite` across every provider (Antigravity, Claude Code, Codex). Steers surface in `pending`; other messages archive into L2 for query-time search.
-- **Self-contained memory:** Lessons store distilled text, path globs, authority, supersession links, dead-ends, helpful/harmful votes, recall frequency, and optional durable git/PR references—never fragile links to deletable local T3 thread IDs.
+- **Zero API keys in the binary:** `sophie` never calls an LLM or asks for API tokens. Deterministic Rust handles harvesting, deduplication, authority ordering, BM25 full-text indexing, and read-only SQL. Your coding agent (on whatever subscription or provider you already use) handles reasoning, distillation, and codification.
+- **One global binary, zero per-repo dependencies:** Install `sophie` once on your `PATH`. It embeds `bebox` and `rodedb` in a single binary (auto-starting a lightweight local server on `127.0.0.1:47291` on demand, or running persistently via `systemd`) with one global store partitioned by repository plus cross-repo `global` rules.
+- **Truth precedence built in:** PR descriptions and human review comments (`authority 1`) automatically trump conflicting git commits (`authority 2`) and earlier session brainstorms (`authority 3`), with explicit conflict hints whenever they overlap on the same branch or files.
+- **Three-tier memory (L0 → L1 → L2):** Instead of lossy ingest-time summarization, `sophie` keeps a lossless event log you can query directly with BM25 and SQL, paired with a hot cache of zero-hop guardrails and dead-ends.
+- **Safe dry-run sandboxes:** Powered by `bebox` Ephemeral CoW Branches, agents can fork `sophie`'s database in microseconds over MCP, test speculative retro passes in a single batched call, inspect the exact diff, and discard without touching main.
 
-## Quick Start
+## How it works
+
+```text
+  GitHub PRs & Reviews (A1)   All Git Commits (A2)   T3 Code Sessions (A3)
+             │                         │                       │
+             └─────────────────────────┼───────────────────────┘
+                                       ▼
+                sophie harvest (pure Rust, watermarked, $0 ingest)
+                                       │
+                                       ▼
+          ┌────────────────────────────────────────────────────────┐
+          │   sophie serve  (single binary: bebox + rodedb + /mcp) │
+          │                                                        │
+          │  L0 · Hot Cache    Distilled rules, dead-ends &        │
+          │       (zero hops)  CODIFIED guardrails (path-scoped,   │
+          │                    ranked by BM25, authority & usage)  │
+          │                                                        │
+          │  L1 · Scent Index  Compact matching raw-event pointers │
+          │       (one hop)    returned alongside every `recall`   │
+          │                                                        │
+          │  L2 · Event Log    Lossless PRs, commits & session     │
+          │       (unlimited)  history queried via `search` / `sql`│
+          └────────────────────────────────────────────────────────┘
+                      ▲                             ▲
+                      │ CLI (`sophie ...`)          │ MCP (`sophie mcp` / `/mcp`)
+                      ▼                             ▼
+           Your coding agents (Antigravity, Claude Code, Codex, ...)
+            • recall before editing   • learn zero-hop rules & dead-ends
+            • search / sql deep history • codify fixes into tests/CI/scripts
+```
+
+1. **Harvest without losing context:** `sophie harvest` incrementally pulls PR descriptions/reviews (via `gh`), all git commits (including `chore`, `fix`, `refactor`, and `revert`), and local T3 Code session history (read-only across every provider). Likely steers enter the `pending` retro queue; all other substantive messages archive directly into L2 so nothing is thrown away at ingest time.
+2. **Recall at the right altitude:** Before editing unfamiliar or sensitive code, an agent calls `sophie_recall`. It immediately gets **L0** path-scoped rules, `dead_end`s, and `CODIFIED` guardrails *plus* **L1** high-scent pointers into raw history. If it needs exact verbatim context, it drills straight into **L2** with `sophie_search` (BM25) or read-only `sophie_sql`.
+3. **Compound into hard guardrails:** When an agent turns a recurring pitfall into a regression test, repo script, CI check, or skill, `sophie_codify` records the artifact path and commit SHA so you can track your real **codification ratio**—how much feedback became permanent code instead of soft prompt prose.
+
+See [docs/architecture.md](docs/architecture.md) for the full schema, ranking model, read-only SQL guardrails, and Ephemeral CoW Branch workflow.
+
+## Quick start
+
+### 1. Build and install
 
 ```sh
 cargo build --profile dist
+install -m 755 target/dist/sophie ~/.local/bin/sophie
+```
 
-# Harvest PRs, git commits, and T3 Code sessions for a repo
-# (automatically starts `sophie serve` on 127.0.0.1:47291)
+### 2. Harvest a repository
+
+Running any CLI command automatically starts `sophie serve` in the background on `127.0.0.1:47291` if it isn't already running (data lives in `~/.local/share/sophie` by default):
+
+```sh
+# Pull PRs/reviews, all git commits, and T3 Code sessions incrementally
 sophie harvest --repo /path/to/repo
 
-# Recall L0 lessons + L1 raw-event scent pointers for files you're about to edit
+# Recall L0 lessons + L1 raw-event scent for files you're about to edit
 sophie recall "wal recovery" --repo /path/to/repo --path src/wal.rs
 
-# Search the L2 lossless event log (PRs, commits, and all session messages)
-sophie search "SIEVE cache eviction" --repo /path/to/repo
+# Search the L2 lossless event log via BM25
+sophie search "raft compaction" --all
 
-# Run strictly read-only SQL (with rodedb FULLTEXT BM25) directly over the event log
-sophie sql "SELECT id, source_kind, title FROM raw_events WHERE search_text MATCH 'raft compaction' LIMIT 10"
+# Query rodedb directly with strictly read-only SQL (supports BM25 / MATCH)
+sophie sql "SELECT id, source_kind, title FROM raw_events WHERE search_text MATCH 'compaction' LIMIT 10"
+```
 
-# Inspect pending signals (ordered PR > commit > session, with conflict hints)
+### 3. Record lessons and track codification
+
+```sh
+# Inspect uncodified pending signals (ordered PR > commit > session, with conflict hints)
 sophie pending --repo /path/to/repo
 
-# Save a distilled zero-hop lesson or dead-end
+# Save a self-contained zero-hop rule or dead-end
 sophie learn \
   --repo owner/repo \
   --kind rule \
@@ -48,41 +91,29 @@ sophie learn \
   --title "Always test WAL recovery with SimDir" \
   --body "Use SimDir crash-recovery tests for every WAL format change."
 
-# Mark a lesson as hardened into a permanent repo guardrail
+# Mark the lesson hardened once backed by a test, script, CI check, or skill
 sophie codify les_... --kind test --path tests/wal_recovery.rs
 
-# View codification ratio and flywheel metrics
-sophie status
+# Check flywheel metrics and codification ratio
+sophie status --all
 ```
 
-## Native MCP Endpoint
+## Connecting to MCP clients & T3 Code
 
-When `sophie serve` is running (default `http://127.0.0.1:47291`), connect any MCP client to:
+`sophie` exposes all tools natively over Streamable HTTP at `http://127.0.0.1:47291/mcp` (MCP `2026-07-28`) **and** includes a built-in `sophie mcp` stdio bridge for any standard MCP client (Antigravity, Claude Code, Codex, Cursor):
 
-```text
-http://127.0.0.1:47291/mcp
-```
+- **Memory & Flywheel tools:** `sophie_recall`, `sophie_search`, `sophie_sql`, `sophie_pending`, `sophie_learn`, `sophie_codify`, `sophie_supersede`, `sophie_feedback`, `sophie_status`
+- **Ephemeral CoW Branch tools:** `branch_create`, `branch_call` (single or batched), `branch_diff`, `branch_rm`
 
-Exposed tools:
-- `sophie_recall` (L0 hot lessons + L1 raw-event scent pointers)
-- `sophie_search` (L2 BM25 search across all `raw_events`)
-- `sophie_sql` (L2 strictly read-only `SELECT`/`WITH`/`EXPLAIN` over `rodedb`)
-- `sophie_pending`
-- `sophie_learn`
-- `sophie_codify`
-- `sophie_supersede`
-- `sophie_feedback`
-- `sophie_status`
-- **Ephemeral CoW Branches (`bebox` v0.7.0 `[branches.mcp]`):** `branch_create`, `branch_call` (single or batched), `branch_diff`, `branch_rm` — fork `rodedb` in microseconds to dry-run speculative retro passes or isolate per-worktree memory without touching main.
+**Recommended local setup:**
+1. Run `sophie serve` as a persistent user service (`systemd --user` / `launchd`).
+2. Register `sophie mcp` as an MCP server in your agent harness (e.g., `command: "sophie"`, `args: ["mcp"]`).
+3. Add a lightweight `runOnSettle` hook running `sophie harvest --repo .` so every completed thread feeds the flywheel automatically.
 
-## Wiring into T3 Code & `AGENTS.md`
+## Documentation
 
-1. **T3 Code Project Script (`runOnSettle: true`, `async: true`):**
-   ```sh
-   sophie harvest --repo .
-   ```
-2. **Minimal `AGENTS.md` snippet:**
-   ```markdown
-   - Before modifying unfamiliar subsystems, call `sophie_recall` (or run `sophie recall --path <file>`) to check repo rules and known dead-ends.
-   - When turning human feedback or PR reviews into permanent guardrails (tests, scripts, CI checks, or skills), record them with `sophie_learn` and `sophie_codify`.
-   ```
+- **[Architecture](docs/architecture.md)** — Single-binary `bebox` + `rodedb` design, 3-tier L0/L1/L2 memory hierarchy, truth precedence, schema, read-only SQL guardrails, and Ephemeral CoW Branches.
+
+## License
+
+Licensed under the [MIT License](LICENSE).
