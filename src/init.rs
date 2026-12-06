@@ -70,7 +70,7 @@ pub struct InitReport {
 
 /// Inspects all supported local coding-agent harnesses without modifying any files.
 pub fn inspect_harnesses(home: &Path) -> Vec<HarnessReport> {
-    configure_harnesses_in_home(home, "", true)
+    configure_harnesses_impl(home, "", true, true)
         .into_iter()
         .map(|mut r| {
             if r.state == HarnessState::WouldConfigure {
@@ -109,13 +109,13 @@ pub async fn run_init(
     };
 
     let harnesses = if opts.configure_mcp {
-        configure_harnesses_in_home(&home, &bin_str, opts.dry_run)
+        configure_harnesses_impl(&home, &bin_str, opts.dry_run, true)
     } else {
         Vec::new()
     };
 
     let instructions = if opts.configure_instructions {
-        configure_instructions_in_home(&home, opts.dry_run)
+        configure_instructions_impl(&home, opts.dry_run, true)
     } else {
         Vec::new()
     };
@@ -184,12 +184,61 @@ pub async fn run_init(
 }
 
 /// Configures `sophie mcp` in every installed harness under `home` that does not already have it.
-/// Existing `sophie` entries are strictly left untouched.
+/// Existing `sophie` entries are strictly left untouched. (Does not probe host `PATH`; use
+/// `run_init` / `inspect_harnesses` for live host detection.)
 pub fn configure_harnesses_in_home(home: &Path, bin: &str, dry_run: bool) -> Vec<HarnessReport> {
+    configure_harnesses_impl(home, bin, dry_run, false)
+}
+
+fn configure_harnesses_impl(
+    home: &Path,
+    bin: &str,
+    dry_run: bool,
+    probe_host_path: bool,
+) -> Vec<HarnessReport> {
+    let claude_installed = home.join(".claude.json").is_file()
+        || home.join(".claude").is_dir()
+        || has_cli_binary(home, &["claude"], probe_host_path);
+    let codex_installed =
+        home.join(".codex").is_dir() || has_cli_binary(home, &["codex"], probe_host_path);
+    let opencode_installed = home.join(".config/opencode").is_dir()
+        || home.join(".local/share/opencode").is_dir()
+        || has_cli_binary(home, &["opencode"], probe_host_path);
+    let antigravity_installed = home.join(".gemini/config").is_dir()
+        || home.join(".gemini/antigravity").is_dir()
+        || home.join(".gemini/antigravity-cli").is_dir()
+        || has_cli_binary(home, &["agy", "antigravity"], probe_host_path);
+
+    let agy_config = home.join(".gemini/config/mcp_config.json");
+    let agy_legacy = home.join(".gemini/antigravity/mcp_config.json");
+    let agy_report = if antigravity_installed
+        && json_file_has_mcp_entry(&agy_legacy, "mcpServers", "sophie")
+        && !json_file_has_mcp_entry(&agy_config, "mcpServers", "sophie")
+    {
+        HarnessReport {
+            name: "Antigravity".to_string(),
+            config_path: agy_legacy.display().to_string(),
+            state: HarnessState::AlreadyConfigured,
+            detail: "already configured (untouched)".to_string(),
+        }
+    } else {
+        configure_json_harness(
+            "Antigravity",
+            antigravity_installed,
+            agy_config,
+            "mcpServers",
+            json!({
+                "command": bin,
+                "args": ["mcp"]
+            }),
+            dry_run,
+        )
+    };
+
     vec![
         configure_json_harness(
             "Claude Code",
-            home.join(".claude.json").is_file() || home.join(".claude").is_dir(),
+            claude_installed,
             home.join(".claude.json"),
             "mcpServers",
             json!({
@@ -199,10 +248,10 @@ pub fn configure_harnesses_in_home(home: &Path, bin: &str, dry_run: bool) -> Vec
             }),
             dry_run,
         ),
-        configure_codex_toml(home, bin, dry_run),
+        configure_codex_toml(home, codex_installed, bin, dry_run),
         configure_json_harness(
             "OpenCode",
-            home.join(".config/opencode").is_dir() || home.join(".local/share/opencode").is_dir(),
+            opencode_installed,
             home.join(".config/opencode/opencode.json"),
             "mcp",
             json!({
@@ -212,18 +261,7 @@ pub fn configure_harnesses_in_home(home: &Path, bin: &str, dry_run: bool) -> Vec
             }),
             dry_run,
         ),
-        configure_json_harness(
-            "Antigravity",
-            home.join(".gemini/antigravity").is_dir()
-                || home.join(".gemini/antigravity-cli").is_dir(),
-            home.join(".gemini/antigravity/mcp_config.json"),
-            "mcpServers",
-            json!({
-                "command": bin,
-                "args": ["mcp"]
-            }),
-            dry_run,
-        ),
+        agy_report,
         configure_json_harness(
             "Cursor",
             home.join(".cursor").is_dir(),
@@ -252,6 +290,44 @@ pub fn configure_harnesses_in_home(home: &Path, bin: &str, dry_run: bool) -> Vec
             dry_run,
         ),
     ]
+}
+
+fn has_cli_binary(home: &Path, names: &[&str], probe_host_path: bool) -> bool {
+    for name in names {
+        if home.join(".local/bin").join(name).is_file() {
+            return true;
+        }
+    }
+    if !probe_host_path {
+        return false;
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            if dir.join(name).is_file() {
+                return true;
+            }
+            #[cfg(windows)]
+            if dir.join(format!("{name}.exe")).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn json_file_has_mcp_entry(path: &Path, servers_key: &str, name: &str) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    val.get(servers_key)
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.contains_key(name))
 }
 
 fn configure_json_harness(
@@ -377,12 +453,17 @@ fn configure_json_harness(
     }
 }
 
-fn configure_codex_toml(home: &Path, bin: &str, dry_run: bool) -> HarnessReport {
+fn configure_codex_toml(
+    home: &Path,
+    installed: bool,
+    bin: &str,
+    dry_run: bool,
+) -> HarnessReport {
     let codex_dir = home.join(".codex");
     let config_path = codex_dir.join("config.toml");
     let path_str = config_path.display().to_string();
 
-    if !codex_dir.is_dir() {
+    if !installed {
         return HarnessReport {
             name: "Codex".to_string(),
             config_path: path_str,
@@ -422,6 +503,15 @@ fn configure_codex_toml(home: &Path, bin: &str, dry_run: bool) -> HarnessReport 
             config_path: path_str,
             state: HarnessState::WouldConfigure,
             detail: "[dry-run] would append `[mcp_servers.sophie]`".to_string(),
+        };
+    }
+
+    if let Err(e) = std::fs::create_dir_all(&codex_dir) {
+        return HarnessReport {
+            name: "Codex".to_string(),
+            config_path: path_str,
+            state: HarnessState::InstalledUnconfigured,
+            detail: format!("failed creating `~/.codex`: {e}"),
         };
     }
 
@@ -468,23 +558,41 @@ fn codex_toml_has_sophie(content: &str) -> bool {
 /// Appends a fenced `sophie` usage snippet to global instruction files for installed harnesses
 /// that don't already reference `sophie`.
 pub fn configure_instructions_in_home(home: &Path, dry_run: bool) -> Vec<InstructionReport> {
+    configure_instructions_impl(home, dry_run, false)
+}
+
+fn configure_instructions_impl(
+    home: &Path,
+    dry_run: bool,
+    probe_host_path: bool,
+) -> Vec<InstructionReport> {
     let targets = [
         (
             "Claude Code",
-            home.join(".claude").is_dir() || home.join(".claude.json").is_file(),
+            home.join(".claude").is_dir()
+                || home.join(".claude.json").is_file()
+                || has_cli_binary(home, &["claude"], probe_host_path),
             home.join(".claude/CLAUDE.md"),
         ),
-        ("Codex", home.join(".codex").is_dir(), home.join(".codex/AGENTS.md")),
+        (
+            "Codex",
+            home.join(".codex").is_dir() || has_cli_binary(home, &["codex"], probe_host_path),
+            home.join(".codex/AGENTS.md"),
+        ),
         (
             "OpenCode",
-            home.join(".config/opencode").is_dir() || home.join(".local/share/opencode").is_dir(),
+            home.join(".config/opencode").is_dir()
+                || home.join(".local/share/opencode").is_dir()
+                || has_cli_binary(home, &["opencode"], probe_host_path),
             home.join(".config/opencode/AGENTS.md"),
         ),
         (
             "Antigravity",
-            home.join(".gemini/antigravity").is_dir()
-                || home.join(".gemini/antigravity-cli").is_dir(),
-            home.join(".gemini/GEMINI.md"),
+            home.join(".gemini/config").is_dir()
+                || home.join(".gemini/antigravity").is_dir()
+                || home.join(".gemini/antigravity-cli").is_dir()
+                || has_cli_binary(home, &["agy", "antigravity"], probe_host_path),
+            home.join(".gemini/config/GEMINI.md"),
         ),
     ];
 
@@ -656,6 +764,21 @@ mod tests {
             i2.iter().find(|i| i.harness == "Codex").unwrap().state,
             HarnessState::AlreadyConfigured
         );
+
+        // Installing `agy` CLI binary without a `~/.gemini` folder yet should still detect Antigravity
+        // and write to `~/.gemini/config/mcp_config.json` + `~/.gemini/config/GEMINI.md`.
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        std::fs::write(home.join(".local/bin/agy"), "#!/bin/sh\n").unwrap();
+        let r3 = configure_harnesses_in_home(&home, "/usr/local/bin/sophie", false);
+        let agy3 = r3.iter().find(|r| r.name == "Antigravity").unwrap();
+        assert_eq!(agy3.state, HarnessState::Configured);
+        assert!(home.join(".gemini/config/mcp_config.json").is_file());
+        let i3 = configure_instructions_in_home(&home, false);
+        assert_eq!(
+            i3.iter().find(|i| i.harness == "Antigravity").unwrap().state,
+            HarnessState::Configured
+        );
+        assert!(home.join(".gemini/config/GEMINI.md").is_file());
 
         let _ = std::fs::remove_dir_all(&home);
     }
