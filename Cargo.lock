@@ -122,7 +122,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bebox-abi"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "bebox-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bebox-abi",
  "dimedb",
@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "bebox-runtime"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "arc-swap",
  "bebox-abi",
@@ -476,7 +476,8 @@ dependencies = [
 [[package]]
 name = "dimedb"
 version = "0.6.0"
-source = "git+https://github.com/j4crev/dimedb?branch=main#4d6aa141b3a8095249cbe9e5258bc2c02cd457d0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83e45508bde36f8a04621a236b27199734d1920d3187576e9c3af3b6b13bd1ce"
 dependencies = [
  "arc-swap",
  "crc32c",
@@ -486,7 +487,8 @@ dependencies = [
 [[package]]
 name = "dimedb-derive"
 version = "0.6.0"
-source = "git+https://github.com/j4crev/dimedb?branch=main#4d6aa141b3a8095249cbe9e5258bc2c02cd457d0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b419e85b1da96a4b0ee64e17a49ad06a4e56fa759c6c9427dc0b69013baddbd8"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1528,7 +1530,8 @@ dependencies = [
 [[package]]
 name = "rodedb"
 version = "0.2.0"
-source = "git+https://github.com/j4crev/rodedb?branch=main#d9acd2774e7c0cc9d344060ffa543d2e638b291c"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7bd25ffd169b61ce3b8e175d6a773f29b54218b9ff71c106eb65eaebd71e55ed"
 dependencies = [
  "arc-swap",
  "crc32c",
@@ -2198,8 +2201,9 @@ checksum = "b39abd59bf32521c7f2301b52d05a6a2c975b6003521cbd0c6dc1582f0a22104"
 
 [[package]]
 name = "unsworn-core"
-version = "0.13.0"
-source = "git+https://github.com/j4crev/unsworn?branch=main#5ff6bd8ff59f07d186e57c969191e2babdf67629"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "91556818098910d3fb1cc0f91c205a7fd732ed2ca2ee0b2bc88f0d838af12005"
 dependencies = [
  "base64",
  "bytes",
@@ -2228,8 +2232,9 @@ dependencies = [
 
 [[package]]
 name = "unsworn-proto"
-version = "0.13.0"
-source = "git+https://github.com/j4crev/unsworn?branch=main#5ff6bd8ff59f07d186e57c969191e2babdf67629"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d9a5f04d199fbe29744aae01c555f36da1fe80aa2cd9e5dd4d00439d608a4bcb"
 dependencies = [
  "bytes",
  "serde",
