@@ -187,8 +187,34 @@ pub fn ingest_harvest(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerRespon
     };
     let now = host.now_ms() as i64;
 
-    if let Some(repo) = &input.repo
-        && let Err(e) = host.sql_exec(
+    if let Some(repo) = &input.repo {
+        let is_noop_repo_touch = input.events.is_empty()
+            && input.watermarks.is_empty()
+            && host
+                .sql_query(
+                    "SELECT root_path, remote_url FROM repos WHERE id = $1 LIMIT 1",
+                    &[Value::String(repo.id.clone())],
+                )
+                .ok()
+                .and_then(|v| rows_from(&v).first().cloned())
+                .is_some_and(|row| {
+                    col_str(&row, "root_path") == repo.root_path
+                        && col_str(&row, "remote_url") == repo.remote_url
+                });
+
+        if is_noop_repo_touch {
+            return HandlerResponse::json(
+                200,
+                json!(HarvestBatchResponse {
+                    inserted: 0,
+                    updated: 0,
+                    total_received: 0,
+                    watermarks_saved: 0,
+                }),
+            );
+        }
+
+        if let Err(e) = host.sql_exec(
             "INSERT INTO repos (id, root_path, remote_url, updated_at)
              VALUES ($1, $2, $3, $4)
              ON CONFLICT (id) DO UPDATE SET
@@ -201,9 +227,9 @@ pub fn ingest_harvest(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerRespon
                 Value::String(repo.remote_url.clone()),
                 json!(now),
             ],
-        )
-    {
-        return err_500(e);
+        ) {
+            return err_500(e);
+        }
     }
 
     let mut inserted = 0usize;

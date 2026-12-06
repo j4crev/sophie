@@ -15,7 +15,7 @@ Every PR review, git commit, and human steer in your coding-agent sessions becom
 ## How it works
 
 ```text
-  GitHub PRs & Reviews (A1)   All Git Commits (A2)   T3 Code Sessions (A3)
+  GitHub PRs & Reviews (A1)   All Git Commits (A2)   Agent Sessions (A3)
              │                         │                       │
              └─────────────────────────┼───────────────────────┘
                                        ▼
@@ -38,12 +38,12 @@ Every PR review, git commit, and human steer in your coding-agent sessions becom
                       ▲                             ▲
                       │ CLI (`sophie ...`)          │ MCP (`sophie mcp` / `/mcp`)
                       ▼                             ▼
-           Your coding agents (Antigravity, Claude Code, Codex, ...)
+        Your coding agents (Claude Code, Codex, Antigravity, OpenCode, T3 Code...)
             • recall before editing   • learn zero-hop rules & dead-ends
             • search / sql deep history • codify fixes into tests/CI/scripts
 ```
 
-1. **Harvest without losing context:** `sophie harvest` incrementally pulls PR descriptions/reviews (via `gh`), all git commits (including `chore`, `fix`, `refactor`, and `revert`), and local T3 Code session history (read-only across every provider). Likely steers enter the `pending` retro queue; all other substantive messages archive directly into L2 so nothing is thrown away at ingest time.
+1. **Harvest without losing context:** `sophie harvest` incrementally pulls PR descriptions/reviews (via `gh`), all git commits (including `chore`, `fix`, `refactor`, and `revert`), and local coding-agent session history (auto-detecting **Claude Code**, **Codex**, **Antigravity**, **OpenCode**, and **T3 Code** whenever present—all optional). Likely steers enter the `pending` retro queue; all other substantive messages archive directly into L2 so nothing is thrown away at ingest time.
 2. **Recall at the right altitude:** Before editing unfamiliar or sensitive code, an agent calls `sophie_recall`. It immediately gets **L0** path-scoped rules, `dead_end`s, and `CODIFIED` guardrails *plus* **L1** high-scent pointers into raw history. If it needs exact verbatim context, it drills straight into **L2** with `sophie_search` (BM25) or read-only `sophie_sql`.
 3. **Compound into hard guardrails:** When an agent turns a recurring pitfall into a regression test, repo script, CI check, or skill, `sophie_codify` records the artifact path and commit SHA so you can track your real **codification ratio**—how much feedback became permanent code instead of soft prompt prose.
 
@@ -63,8 +63,11 @@ install -m 755 target/dist/sophie ~/.local/bin/sophie
 Running any CLI command automatically starts `sophie serve` in the background on `127.0.0.1:47291` if it isn't already running (data lives in `~/.local/share/sophie` by default):
 
 ```sh
-# Pull PRs/reviews, all git commits, and T3 Code sessions incrementally
+# Pull PRs/reviews, all git commits, and local agent sessions incrementally
 sophie harvest --repo /path/to/repo
+
+# Or auto-discover & harvest all tracked repos, local agent workspaces, and watched folders
+sophie harvest --all
 
 # Recall L0 lessons + L1 raw-event scent (all arguments are optional)
 sophie recall "wal recovery"
@@ -99,17 +102,17 @@ sophie codify les_... --kind test --path tests/wal_recovery.rs
 sophie status --all
 ```
 
-## Connecting to MCP clients & T3 Code
+## Connecting to MCP clients
 
-`sophie` exposes all tools natively over Streamable HTTP at `http://127.0.0.1:47291/mcp` (MCP `2026-07-28`) **and** includes a built-in `sophie mcp` stdio bridge for any standard MCP client (Antigravity, Claude Code, Codex, Cursor):
+`sophie` exposes all tools natively over Streamable HTTP at `http://127.0.0.1:47291/mcp` (MCP `2026-07-28`) **and** includes a built-in `sophie mcp` stdio bridge for any standard MCP client (Claude Code, Codex, Antigravity, OpenCode, T3 Code, Cursor):
 
 - **Memory & Flywheel tools:** `sophie_recall`, `sophie_search`, `sophie_sql`, `sophie_pending`, `sophie_learn`, `sophie_codify`, `sophie_supersede`, `sophie_feedback`, `sophie_status`
 - **Ephemeral CoW Branch tools:** `branch_create`, `branch_call` (single or batched), `branch_diff`, `branch_rm`
 
 **Recommended local setup:**
-1. Run `sophie serve` as a persistent user service (`systemd --user` / `launchd`).
+1. Run `sophie serve` as a persistent user service (`systemd --user` / `launchd`). It automatically discovers and incrementally harvests all tracked repositories, local agent workspaces (Claude Code, Codex, Antigravity, OpenCode, T3 Code), and any `--watch` directories every 15 minutes (`--harvest-interval 0` disables)—no cron or custom editor hooks required.
 2. Register `sophie mcp` as an MCP server in your agent harness (e.g., `command: "sophie"`, `args: ["mcp"]`).
-3. Add a lightweight `runOnSettle` hook running `sophie harvest --repo .` so every completed thread feeds the flywheel automatically.
+3. Optionally pass `--watch <path>` (or set `SOPHIE_WATCH_DIRS`) on `sophie serve`—or run `sophie harvest --repo <path>` once per repo so `sophie` keeps it updated automatically.
 
 ## Documentation
 

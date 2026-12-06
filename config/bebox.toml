@@ -122,7 +122,7 @@ input = { type = "object", properties = { repo = { type = "string", description 
 
 [[mcp.tool]]
 name = "sophie_search"
-description = "Search the L2 lossless event log (raw_events: PR descriptions/reviews, all git commits, and all harvested T3 session messages—pending, processed, and archived) using rodedb BM25 full-text search and optional repo/path/source filters."
+description = "Search the L2 lossless event log (raw_events: PR descriptions/reviews, all git commits, and all harvested local agent session messages—pending, processed, and archived) using rodedb BM25 full-text search and optional repo/path/source filters."
 handler = "handlers/sophie.rs#search"
 annotations = { read_only = true }
 input = { type = "object", properties = { query = { type = "string", description = "Keyword query for BM25 full-text search over title, body, and paths" }, repo = { type = "string", description = "Optional canonical repo ID filter (e.g. j4crev/rodedb)" }, source_kind = { type = "string", description = "Optional filter: pr_description, pr_review, git_commit, session_steer, or session_message" }, paths = { type = "array", items = { type = "string" }, description = "Optional file paths to boost/filter matching events" }, include_dismissed = { type = "boolean", description = "Include dismissed events (default false)" }, limit = { type = "integer", minimum = 1, maximum = 100, description = "Maximum events to return (default 20)" } } }

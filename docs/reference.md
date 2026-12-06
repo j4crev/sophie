@@ -35,7 +35,7 @@ Run `sophie --help` or `sophie <command> --help` for built-in usage output.
 - **Auto-starting local server:** Every client command (`harvest`, `recall`, `search`, `sql`, `pending`, `learn`, `codify`, `supersede`, `feedback`, `status`, and `mcp`) pings `<url>/health`. If `--url` points to `127.0.0.1` or `localhost` and `sophie serve` isn't running, `sophie` spawns it detached in the background automatically unless `--no-autostart` is passed. Remote `--url` targets are never auto-started.
 - **Repository resolution (`--repo`):** When omitted, most commands detect the git repository from the current working directory and derive its canonical slug (`owner/repo` from `origin`, or `local/<dirname>` if no remote exists). Passing a local path resolves its git slug; passing a slug like `j4crev/rodedb` directly queries that repo from anywhere.
 - **Path matching (`--path` / `-p`):** Repeatable. Supports exact repo-relative paths (`src/wal.rs`), directory prefixes (`src/wal`), and globs (`src/wal*.rs`, `consensus/src/**`, `.github/workflows/*.yml`).
-- **Authority tiers (`--authority`):** Lower numbers win on conflict: `0` = `manual`, `1` = `pr` (PR descriptions & human review comments), `2` = `git_commit`, `3` = `session` (T3 Code session steers/messages).
+- **Authority tiers (`--authority`):** Lower numbers win on conflict: `0` = `manual`, `1` = `pr` (PR descriptions & human review comments), `2` = `git_commit`, `3` = `session` (local coding-agent session steers/messages).
 - **Machine-readable output (`--json`):** Available on all client commands for scripting and agent consumption.
 
 ### Environment Variables
@@ -44,7 +44,13 @@ Run `sophie --help` or `sophie <command> --help` for built-in usage output.
 | :--- | :--- | :--- |
 | `SOPHIE_URL` | `http://127.0.0.1:47291` | Default server base URL (`--url`). Set this to point a laptop CLI at a remote/shared `sophie serve` host. |
 | `SOPHIE_DATA_DIR` | `$XDG_DATA_HOME/sophie` or `~/.local/share/sophie` | Directory for the global `rodedb` database (`--data-dir`). |
-| `T3_STATE_DB` | `~/.t3/userdata/statev2.sqlite` | Override path to T3 Code's local SQLite state database for read-only session harvesting. |
+| `SOPHIE_HARVEST_INTERVAL_SECS` | `900` | Background auto-harvest sweep interval in seconds for `sophie serve` (`0` disables). |
+| `SOPHIE_WATCH_DIRS` | *(unset)* | Comma-separated repo or parent workspace directories to scan for git repos during background sweeps or `sophie harvest --all`. |
+| `CLAUDE_PROJECTS_DIR` | `~/.claude/projects` | Override directory for Claude Code JSONL transcripts (auto-detected if present). |
+| `CODEX_SESSIONS_DIR` | `~/.codex/sessions` | Override directory for Codex CLI JSONL rollouts (auto-detected if present). |
+| `ANTIGRAVITY_BRAIN_DIR` | `~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/brain` | Override directory for Antigravity conversation brain transcripts (auto-detected if present). |
+| `OPENCODE_DB` | `~/.local/share/opencode/opencode.db` | Override path to OpenCode's SQLite database (auto-detected if present). |
+| `T3_STATE_DB` | `~/.t3/userdata/statev2.sqlite` | Override path to T3 Code's local SQLite state database (auto-detected if present). |
 | `RUST_LOG` | `info` | Log filter used by `sophie serve` (e.g., `RUST_LOG=debug sophie serve`). |
 
 ---
@@ -63,21 +69,26 @@ Accepted before or after any subcommand.
 
 ## `sophie serve`
 
-Runs the embedded `bebox` HTTP + native Streamable HTTP `/mcp` server over the global `rodedb` store.
+Runs the embedded `bebox` HTTP + native Streamable HTTP `/mcp` server over the global `rodedb` store, with built-in periodic background harvesting.
 
-**Why use it:** Run persistently via `systemd --user` or `launchd` so MCP clients always find `sophie` running with warm caches, or bind on a VPS/private network to share one `sophie` instance across machines.
+**Why use it:** Run persistently via `systemd --user` or `launchd` so MCP clients always find `sophie` running with warm caches and fresh history. Every `--harvest-interval` seconds (default 15 minutes), `sophie serve` automatically discovers git repositories from previously tracked `repos`, installed coding-agent workspaces (Claude Code, Codex, Antigravity, OpenCode, T3 Code), and any `--watch` directories, harvesting only new signals since saved watermarks (zero DB writes when idle).
 
 ```sh
-# Default local daemon
+# Default local daemon (auto-harvests every 15m)
 sophie serve
 
-# Custom port and data directory
-sophie serve --listen 127.0.0.1:48000 --data-dir /srv/sophie
+# Also watch a workspace directory for new git repos
+sophie serve --watch ~/code --harvest-interval 600
+
+# Remote/shared server with background local harvesting disabled
+sophie serve --listen 127.0.0.1:48000 --data-dir /srv/sophie --harvest-interval 0
 ```
 
 | Flag | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--listen <ADDR>` | string | `127.0.0.1:47291` | TCP `host:port` to bind for HTTP (`/v1/*`, `/health`) and native `/mcp`. |
+| `--harvest-interval <SECS>` | integer | `900` (`SOPHIE_HARVEST_INTERVAL_SECS`) | Background harvest sweep interval in seconds. Set to `0` to disable automatic background harvesting. |
+| `--watch <PATH>` | path | *(none)* (`SOPHIE_WATCH_DIRS`) | Repeatable repo path or parent workspace directory to scan (1 level deep) for git repos. |
 
 ---
 
@@ -85,7 +96,7 @@ sophie serve --listen 127.0.0.1:48000 --data-dir /srv/sophie
 
 Runs a JSON-RPC 2.0 MCP server over `stdin`/`stdout` bridged to `sophie serve`'s native `bebox` `/mcp` endpoint.
 
-**Why use it:** Connects `sophie` directly into MCP hosts (T3 Code, Claude Code, Codex, Cursor) regardless of whether the host speaks MCP `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`, or `2026-07-28`. Exposes all 9 `sophie_*` tools plus all 4 `bebox` Ephemeral CoW Branch tools.
+**Why use it:** Connects `sophie` directly into MCP hosts (Claude Code, Codex, Antigravity, OpenCode, T3 Code, Cursor) regardless of whether the host speaks MCP `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`, or `2026-07-28`. Exposes all 9 `sophie_*` tools plus all 4 `bebox` Ephemeral CoW Branch tools.
 
 ```sh
 # Typically configured in your MCP host rather than run interactively:
@@ -99,13 +110,16 @@ Takes no subcommand-specific flags (honors global `--url`, `--data-dir`, and `--
 
 ## `sophie harvest`
 
-Deterministically sweeps new signals from GitHub PRs/reviews (via `gh`), all git commits, and T3 Code's local session database into `raw_events`. Incremental via saved watermarks—zero LLM calls and zero API keys.
+Deterministically sweeps new signals from GitHub PRs/reviews (via `gh`), all git commits, and local coding-agent session logs (auto-detecting Claude Code, Codex, Antigravity, OpenCode, and T3 Code when installed) into `raw_events`. Incremental via saved watermarks—zero LLM calls and zero API keys.
 
-**Why use it:** Wire into a `runOnSettle` project script, git hook, or cron so every commit, PR review, and session message is captured automatically without agents having to remember.
+**Why use it:** Run manually anytime to pull fresh commits/PRs/sessions immediately, backfill deeper history with `--full`, or sweep every discovered repository with `--all`. (When `sophie serve` is running with its default `--harvest-interval`, incremental harvesting also happens automatically in the background.)
 
 ```sh
-# Incremental harvest of the current repo (all 3 sources)
+# Incremental harvest of the current repo (all sources)
 sophie harvest
+
+# Auto-discover & harvest all tracked repos, local agent workspaces, and watched dirs
+sophie harvest --all
 
 # Harvest a specific repo
 sophie harvest --repo /home/dev/code/rodedb
@@ -113,16 +127,18 @@ sophie harvest --repo /home/dev/code/rodedb
 # Backfill deeper history ignoring saved watermarks (e.g., first setup or after a parser upgrade)
 sophie harvest --repo /home/dev/code/rodedb --full --limit 200
 
-# Offline mode: git + local T3 sessions only, skip GitHub API calls
+# Offline mode: git + local agent sessions only, skip GitHub API calls
 sophie harvest --no-pr
 ```
 
 | Flag | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--repo <PATH>` | path | `.` | Path inside the target git repository to harvest. |
+| `--repo <PATH>` | path | `.` | Path inside the target git repository to harvest (ignored when `--all` is set). |
+| `--all` | bool | `false` | Auto-discover and harvest all tracked `repos`, local agent workspaces, and `--watch` directories. |
+| `--watch <PATH>` | path | *(none)* (`SOPHIE_WATCH_DIRS`) | Repeatable repo path or parent workspace directory to include with `--all`. |
 | `--no-git` | bool | `false` | Skip git commit harvesting. |
 | `--no-pr` | bool | `false` | Skip GitHub PR description & review harvesting (`gh`). Useful offline or for local-only repos. |
-| `--no-t3` | bool | `false` | Skip T3 Code local session log harvesting (`statev2.sqlite`). Useful in CI where no T3 DB exists. |
+| `--no-sessions` | bool | `false` | Skip local coding-agent session log harvesting (Claude Code, Codex, Antigravity, OpenCode, T3 Code). Useful in CI. |
 | `--limit <N>` | integer | `50` | Maximum items fetched per source in a single run. |
 | `--full` | bool | `false` | Ignore saved watermarks and re-scan the latest `--limit` items per source (existing event statuses like `processed`/`dismissed` are preserved). |
 | `--json` | bool | `false` | Print structured JSON summary (`repo`, `result`, `notes`). |

@@ -14,8 +14,8 @@ CREATE TABLE IF NOT EXISTS watermarks (
     updated_at INT NOT NULL
 );
 
--- Harvested raw signals (PR descriptions/reviews > git commits > T3 session steers).
--- Self-contained text snippets; never depends on ephemeral local T3 thread IDs.
+-- Harvested raw signals (PR descriptions/reviews > git commits > agent session steers).
+-- Self-contained text snippets; never depends on ephemeral local session/thread IDs.
 CREATE TABLE IF NOT EXISTS raw_events (
     id TEXT PRIMARY KEY,
     repo_id TEXT NOT NULL,

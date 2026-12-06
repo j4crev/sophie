@@ -1,17 +1,68 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bebox_abi::{Cartridge, CartridgeManifest};
 use bebox_core::CartridgeSource;
 use bebox_runtime::{BeboxEngine, HyperOutbound, SystemClock, SystemRng, serve_engine};
 
+use crate::client::SophieClient;
 use crate::handlers;
+use crate::harvest::sessions::SessionPaths;
+use crate::harvest::{
+    HarvestOptions, discover_git_repos, fetch_tracked_repo_roots, harvest_repo,
+};
 
 const BEBOX_TOML_TEMPLATE: &str = include_str!("../config/bebox.toml");
 const SCHEMA_SQL: &str = include_str!("../config/schema.sql");
 
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:47291";
+pub const DEFAULT_HARVEST_INTERVAL_SECS: u64 = 900;
+
+#[derive(Debug, Clone)]
+pub struct ServerOptions {
+    /// Background harvest sweep interval in seconds (`0` disables background harvesting).
+    pub harvest_interval_secs: u64,
+    /// Delay after server boot before the first background harvest sweep.
+    pub harvest_initial_delay_secs: u64,
+    /// Additional repository paths or parent workspace directories to scan for git repos.
+    pub watch_dirs: Vec<PathBuf>,
+    /// Optional explicit session storage paths for repo discovery (defaults to auto-detection).
+    pub session_paths: Option<SessionPaths>,
+    /// Enable git commit harvesting in background sweeps.
+    pub include_git: bool,
+    /// Enable GitHub PR/review harvesting in background sweeps.
+    pub include_pr: bool,
+    /// Enable local coding-agent session harvesting in background sweeps.
+    pub include_sessions: bool,
+    /// Max items per source per repo per background sweep.
+    pub harvest_limit: usize,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            harvest_interval_secs: DEFAULT_HARVEST_INTERVAL_SECS,
+            harvest_initial_delay_secs: 5,
+            watch_dirs: Vec::new(),
+            session_paths: None,
+            include_git: true,
+            include_pr: true,
+            include_sessions: true,
+            harvest_limit: 50,
+        }
+    }
+}
+
+impl ServerOptions {
+    pub fn disabled_harvest() -> Self {
+        Self {
+            harvest_interval_secs: 0,
+            ..Self::default()
+        }
+    }
+}
 
 pub fn default_data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("SOPHIE_DATA_DIR")
@@ -87,14 +138,174 @@ pub fn open_engine(data_dir: &Path, listen: &str) -> Result<(Arc<BeboxEngine>, b
     Ok((engine, client))
 }
 
-/// Starts the embedded `bebox` HTTP + native `/mcp` server for `sophie`.
+/// Starts the embedded `bebox` HTTP + native `/mcp` server for `sophie` without background harvesting.
 pub async fn run_server(data_dir: PathBuf, listen: String) -> Result<(), String> {
+    run_server_with_options(data_dir, listen, ServerOptions::disabled_harvest()).await
+}
+
+/// Starts the embedded `bebox` HTTP + native `/mcp` server for `sophie` with full `ServerOptions`,
+/// including optional background auto-discovery and periodic harvesting.
+pub async fn run_server_with_options(
+    data_dir: PathBuf,
+    listen: String,
+    opts: ServerOptions,
+) -> Result<(), String> {
     let (engine, client) = open_engine(&data_dir, &listen)?;
     tracing::info!(
         listen = %listen,
         data_dir = %data_dir.display(),
         mcp = %format!("http://{listen}/mcp"),
+        harvest_interval_secs = opts.harvest_interval_secs,
+        watch_dirs = opts.watch_dirs.len(),
         "sophie server ready (bebox + rodedb)"
     );
-    serve_engine(engine, client, None, Some(listen)).await
+
+    let bg_guard = if opts.harvest_interval_secs > 0 {
+        let base_url = loopback_url_for_listen(&listen);
+        let handle = spawn_background_harvester(base_url, data_dir.clone(), opts);
+        Some(AbortOnDrop(handle))
+    } else {
+        None
+    };
+
+    let res = serve_engine(engine, client, None, Some(listen)).await;
+    drop(bg_guard);
+    res
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn spawn_background_harvester(
+    base_url: String,
+    data_dir: PathBuf,
+    opts: ServerOptions,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let client = SophieClient::new(base_url, data_dir, false);
+        if opts.harvest_initial_delay_secs > 0 {
+            tokio::time::sleep(Duration::from_secs(opts.harvest_initial_delay_secs)).await;
+        }
+        // Wait until the local HTTP listener is accepting requests.
+        for _ in 0..30 {
+            if client.ping().await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        let mut ticker = tokio::time::interval(Duration::from_secs(opts.harvest_interval_secs));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            ticker.tick().await;
+            run_background_sweep(&client, &opts).await;
+        }
+    })
+}
+
+async fn run_background_sweep(client: &SophieClient, opts: &ServerOptions) {
+    let tracked = fetch_tracked_repo_roots(client).await;
+    let watch_dirs = opts.watch_dirs.clone();
+    let explicit_sessions = opts.session_paths.clone();
+
+    let repos = tokio::task::spawn_blocking(move || {
+        let detected = explicit_sessions.unwrap_or_else(SessionPaths::detect);
+        discover_git_repos(&tracked, &watch_dirs, Some(&detected))
+    })
+    .await
+    .unwrap_or_default();
+
+    if repos.is_empty() {
+        tracing::debug!("background harvest sweep: no repositories discovered");
+        return;
+    }
+
+    let mut total_inserted = 0usize;
+    let mut total_updated = 0usize;
+    let mut total_errors = 0usize;
+
+    for repo_path in &repos {
+        let res = harvest_repo(
+            client,
+            HarvestOptions {
+                repo_path: repo_path.clone(),
+                include_git: opts.include_git,
+                include_pr: opts.include_pr,
+                include_sessions: opts.include_sessions,
+                limit: opts.harvest_limit,
+                full: false,
+            },
+        )
+        .await;
+        match res {
+            Ok(summary) => {
+                total_inserted += summary.result.inserted;
+                total_updated += summary.result.updated;
+            }
+            Err(err) => {
+                total_errors += 1;
+                tracing::warn!(
+                    repo = %repo_path.display(),
+                    error = %err,
+                    "background harvest failed for repository"
+                );
+            }
+        }
+    }
+
+    if total_inserted > 0 || total_updated > 0 || total_errors > 0 {
+        tracing::info!(
+            repos = repos.len(),
+            inserted = total_inserted,
+            updated = total_updated,
+            errors = total_errors,
+            "background harvest sweep finished"
+        );
+    } else {
+        tracing::debug!(
+            repos = repos.len(),
+            "background harvest sweep: all repositories up to date"
+        );
+    }
+}
+
+/// Converts a server listen address (e.g., `0.0.0.0:47291` or `[::]:47291`) into a local
+/// loopback HTTP base URL reachable from inside the same host.
+pub fn loopback_url_for_listen(listen: &str) -> String {
+    if let Some(port) = listen.strip_prefix("0.0.0.0:") {
+        format!("http://127.0.0.1:{port}")
+    } else if let Some(port) = listen.strip_prefix("[::]:") {
+        format!("http://[::1]:{port}")
+    } else if let Some(port) = listen.strip_prefix("::") {
+        format!("http://[::1]{port}")
+    } else {
+        format!("http://{listen}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_wildcard_listen_addresses_to_loopback() {
+        assert_eq!(
+            loopback_url_for_listen("127.0.0.1:47291"),
+            "http://127.0.0.1:47291"
+        );
+        assert_eq!(
+            loopback_url_for_listen("0.0.0.0:47291"),
+            "http://127.0.0.1:47291"
+        );
+        assert_eq!(
+            loopback_url_for_listen("[::]:47291"),
+            "http://[::1]:47291"
+        );
+    }
 }

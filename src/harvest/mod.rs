@@ -1,18 +1,30 @@
 pub mod git;
 pub mod github;
-pub mod t3;
+pub mod sessions;
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::types::{RawEventInput, RepoMeta, WatermarkSetRequest};
+use serde::Serialize;
+
+use crate::client::SophieClient;
+use crate::harvest::git::harvest_git;
+use crate::harvest::github::harvest_github_prs;
+use crate::harvest::sessions::{
+    SESSION_SOURCES, SessionPaths, discover_session_project_paths, harvest_all_sessions,
+};
+use crate::types::{
+    HarvestBatchRequest, HarvestBatchResponse, RawEventInput, RepoMeta, SqlQueryRequest,
+    SqlQueryResponse, WatermarkGetRequest, WatermarkResponse, WatermarkSetRequest,
+};
 
 #[derive(Debug, Clone)]
 pub struct HarvestOptions {
     pub repo_path: PathBuf,
     pub include_git: bool,
     pub include_pr: bool,
-    pub include_t3: bool,
+    pub include_sessions: bool,
     pub limit: usize,
     pub full: bool,
 }
@@ -22,6 +34,222 @@ pub struct SourceHarvest {
     pub events: Vec<RawEventInput>,
     pub watermark: Option<WatermarkSetRequest>,
     pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HarvestRunSummary {
+    pub repo: RepoMeta,
+    pub result: HarvestBatchResponse,
+    pub notes: Vec<String>,
+}
+
+/// Discovers unique canonical git repository roots from:
+/// 1. Previously tracked `repos.root_path` rows in sophie's DB,
+/// 2. Explicitly configured `--watch` directories (either a git repo itself or a parent folder
+///    containing immediate child git repos), and
+/// 3. Installed local coding-agent session stores (Claude Code, Codex, Antigravity, OpenCode,
+///    and T3 Code) when present on disk.
+pub fn discover_git_repos(
+    tracked_roots: &[PathBuf],
+    watch_dirs: &[PathBuf],
+    session_paths: Option<&SessionPaths>,
+) -> Vec<PathBuf> {
+    let mut seen = BTreeSet::new();
+
+    for root in tracked_roots {
+        collect_git_repos_from_path(root, false, &mut seen);
+    }
+
+    for dir in watch_dirs {
+        collect_git_repos_from_path(dir, true, &mut seen);
+    }
+
+    if let Some(paths) = session_paths {
+        for path in discover_session_project_paths(paths) {
+            collect_git_repos_from_path(&path, true, &mut seen);
+        }
+    }
+
+    seen.into_iter().collect()
+}
+
+fn collect_git_repos_from_path(path: &Path, scan_children_if_parent: bool, out: &mut BTreeSet<PathBuf>) {
+    if !path.is_dir() {
+        return;
+    }
+    if path.join(".git").exists() {
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            out.insert(canon);
+        }
+        return;
+    }
+    if !scan_children_if_parent {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|s| s.starts_with('.')) {
+            continue;
+        }
+        let child = entry.path();
+        if child.is_dir() && child.join(".git").exists()
+            && let Ok(canon) = std::fs::canonicalize(&child)
+        {
+            out.insert(canon);
+        }
+    }
+}
+
+/// Queries the running sophie server for all currently tracked repository `root_path`s.
+pub async fn fetch_tracked_repo_roots(client: &SophieClient) -> Vec<PathBuf> {
+    let resp: Result<SqlQueryResponse, String> = client
+        .post_json(
+            "/v1/sql",
+            &SqlQueryRequest {
+                sql: "SELECT root_path FROM repos ORDER BY updated_at DESC".to_string(),
+                max_rows: 500,
+            },
+        )
+        .await;
+    match resp {
+        Ok(r) => r
+            .rows
+            .into_iter()
+            .filter_map(|row| {
+                row.get("root_path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Harvests a single git repository across enabled sources and posts the batch to sophie.
+/// Blocking subprocess (`git`, `gh`) and SQLite reads run on Tokio's blocking thread pool.
+pub async fn harvest_repo(
+    client: &SophieClient,
+    opts: HarvestOptions,
+) -> Result<HarvestRunSummary, String> {
+    let repo_path = opts.repo_path.clone();
+    let repo = tokio::task::spawn_blocking(move || resolve_repo_meta(&repo_path))
+        .await
+        .map_err(|e| format!("harvest task panicked: {e}"))??;
+
+    client.ensure_running().await?;
+
+    let wm_pr = if opts.include_pr && !opts.full {
+        fetch_watermark(client, &format!("gh_pr:{}", repo.id)).await
+    } else {
+        None
+    };
+    let wm_git = if opts.include_git && !opts.full {
+        fetch_watermark(client, &format!("git:{}", repo.id)).await
+    } else {
+        None
+    };
+    let mut session_watermarks = HashMap::new();
+    if opts.include_sessions && !opts.full {
+        for source in SESSION_SOURCES {
+            let key = format!("{source}:{}", repo.id);
+            if let Some(cursor) = fetch_watermark(client, &key).await {
+                session_watermarks.insert(key, cursor);
+            }
+        }
+    }
+
+    let repo_for_blocking = repo.clone();
+    let include_pr = opts.include_pr;
+    let include_git = opts.include_git;
+    let include_sessions = opts.include_sessions;
+    let limit = opts.limit;
+
+    let (all_events, all_watermarks, notes) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let mut all_events = Vec::new();
+        let mut all_watermarks = Vec::new();
+        let mut notes = Vec::new();
+
+        // 1. GitHub PRs & human reviews (Authority 1)
+        if include_pr {
+            let res = harvest_github_prs(&repo_for_blocking, wm_pr.as_deref(), limit)?;
+            if let Some(n) = res.note {
+                notes.push(n);
+            }
+            all_events.extend(res.events);
+            if let Some(w) = res.watermark {
+                all_watermarks.push(w);
+            }
+        }
+
+        // 2. Git commits — ALL commit types (Authority 2)
+        if include_git {
+            let res = harvest_git(&repo_for_blocking, wm_git.as_deref(), limit)?;
+            if let Some(n) = res.note {
+                notes.push(n);
+            }
+            all_events.extend(res.events);
+            if let Some(w) = res.watermark {
+                all_watermarks.push(w);
+            }
+        }
+
+        // 3. Local coding-agent session logs (Authority 3: Claude Code, Codex, Antigravity, OpenCode, T3 Code)
+        if include_sessions {
+            let session_paths = SessionPaths::detect();
+            for res in harvest_all_sessions(
+                &repo_for_blocking,
+                &session_paths,
+                &session_watermarks,
+                limit,
+            )? {
+                if let Some(n) = res.note {
+                    notes.push(n);
+                }
+                all_events.extend(res.events);
+                if let Some(w) = res.watermark {
+                    all_watermarks.push(w);
+                }
+            }
+        }
+
+        Ok((all_events, all_watermarks, notes))
+    })
+    .await
+    .map_err(|e| format!("harvest task panicked: {e}"))??;
+
+    let result: HarvestBatchResponse = client
+        .post_json(
+            "/v1/harvest",
+            &HarvestBatchRequest {
+                repo: Some(repo.clone()),
+                events: all_events,
+                watermarks: all_watermarks,
+            },
+        )
+        .await?;
+
+    Ok(HarvestRunSummary {
+        repo,
+        result,
+        notes,
+    })
+}
+
+async fn fetch_watermark(client: &SophieClient, key: &str) -> Option<String> {
+    let resp: Result<WatermarkResponse, String> = client
+        .post_json(
+            "/v1/watermarks/get",
+            &WatermarkGetRequest {
+                key: key.to_string(),
+            },
+        )
+        .await;
+    resp.ok().and_then(|r| r.cursor)
 }
 
 /// Resolves canonical `RepoMeta` for `path` (git toplevel + normalized `owner/repo` slug if remote exists).
@@ -128,5 +356,87 @@ mod tests {
             Some("j4crev/dimedb")
         );
         assert_eq!(parse_repo_slug(""), None);
+    }
+
+    #[test]
+    fn discovers_repos_from_tracked_watch_and_t3_db() {
+        let base = std::env::temp_dir().join(format!(
+            "sophie_discover_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let parent = base.join("workspace");
+        let repo_a = parent.join("repo_a");
+        let repo_b = parent.join("repo_b");
+        let not_a_repo = parent.join("notes");
+        let hidden_repo = parent.join(".hidden_repo");
+        let standalone = base.join("standalone");
+        let tracked_only = base.join("tracked_only");
+        let watched_direct = base.join("watched_direct");
+        let deleted_proj = base.join("deleted_proj");
+
+        for dir in [
+            &repo_a,
+            &repo_b,
+            &hidden_repo,
+            &standalone,
+            &tracked_only,
+            &watched_direct,
+            &deleted_proj,
+        ] {
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+        }
+        std::fs::create_dir_all(&not_a_repo).unwrap();
+
+        let t3_db = base.join("statev2.sqlite");
+        let conn = rusqlite::Connection::open(&t3_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY,
+                workspace_root TEXT NOT NULL,
+                tracked_folders_json TEXT,
+                deleted_at TEXT
+            );",
+        )
+        .unwrap();
+        let tracked_json = serde_json::json!([{ "path": repo_a.to_string_lossy() }]).to_string();
+        conn.execute(
+            "INSERT INTO projection_projects VALUES ('p1', ?1, ?2, NULL)",
+            rusqlite::params![parent.to_string_lossy(), tracked_json],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects VALUES ('p2', ?1, NULL, NULL)",
+            rusqlite::params![standalone.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects VALUES ('p3', ?1, NULL, '2026-01-01T00:00:00Z')",
+            rusqlite::params![deleted_proj.to_string_lossy()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let session_paths = SessionPaths {
+            t3_db: Some(t3_db),
+            ..SessionPaths::empty()
+        };
+        let discovered = discover_git_repos(
+            &[tracked_only.clone(), base.join("missing")],
+            &[watched_direct.clone(), repo_a.clone()],
+            Some(&session_paths),
+        );
+
+        let expected: BTreeSet<PathBuf> = [repo_a, repo_b, standalone, tracked_only, watched_direct]
+            .into_iter()
+            .map(|p| std::fs::canonicalize(p).unwrap())
+            .collect();
+        let actual: BTreeSet<PathBuf> = discovered.into_iter().collect();
+        assert_eq!(actual, expected);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -8,7 +8,8 @@ use hyper_util::client::legacy::{Client, connect::HttpConnector};
 use hyper_util::rt::TokioExecutor;
 use serde_json::{Value, json};
 use sophie::client::SophieClient;
-use sophie::server::run_server;
+use sophie::harvest::sessions::SessionPaths;
+use sophie::server::{ServerOptions, run_server, run_server_with_options};
 use sophie::types::{
     CodifyRequest, CodifyResponse, FeedbackRequest, FeedbackResponse, HarvestBatchRequest,
     HarvestBatchResponse, LearnRequest, LearnResponse, PendingRequest, PendingResponse,
@@ -605,6 +606,144 @@ async fn end_to_end_flywheel_and_mcp() {
     assert!(
         !main_after.lessons.iter().any(|l| l.id == branch_lesson_id),
         "branch-only lesson must never leak into main rodedb store"
+    );
+
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn background_harvester_discovers_watch_dir_and_noop_is_idle_safe() {
+    let tmp = std::env::temp_dir().join(format!(
+        "sophie_bg_harvest_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let data_dir = tmp.join("data");
+    let workspace = tmp.join("workspace");
+    let repo_dir = workspace.join("demo-repo");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    // Initialize a tiny local git repo with one commit.
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .output()
+            .expect("git command");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test User"]);
+    std::fs::write(repo_dir.join("README.md"), "# Demo\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-m", "feat: initial commit"]);
+
+    let listen = free_local_addr();
+    let base_url = format!("http://{listen}");
+
+    let server_dir = data_dir.clone();
+    let server_listen = listen.clone();
+    let watch_parent = workspace.clone();
+    let server_handle = tokio::spawn(async move {
+        let _ = run_server_with_options(
+            server_dir,
+            server_listen,
+            ServerOptions {
+                harvest_interval_secs: 60,
+                harvest_initial_delay_secs: 0,
+                watch_dirs: vec![watch_parent],
+                session_paths: Some(SessionPaths::empty()),
+                include_git: true,
+                include_pr: false,
+                include_sessions: false,
+                harvest_limit: 20,
+            },
+        )
+        .await;
+    });
+
+    let client = SophieClient::new(base_url, data_dir, false);
+    let mut harvested = false;
+    for _ in 0..80 {
+        if let Ok(st) = client
+            .post_json::<StatusRequest, StatusResponse>("/v1/status", &StatusRequest { repo: None })
+            .await
+            && st.repos_tracked == 1
+            && st.raw_events_total == 1
+        {
+            harvested = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        harvested,
+        "background harvester should automatically discover and harvest demo-repo"
+    );
+
+    // Capture the repo's initial updated_at, then send an empty no-op harvest batch.
+    let before: SqlQueryResponse = client
+        .post_json(
+            "/v1/sql",
+            &SqlQueryRequest {
+                sql: "SELECT id, root_path, remote_url, updated_at FROM repos LIMIT 1".to_string(),
+                max_rows: 5,
+            },
+        )
+        .await
+        .expect("query repos");
+    assert_eq!(before.row_count, 1);
+    let repo_id = before.rows[0]["id"].as_str().unwrap().to_string();
+    let root_path = before.rows[0]["root_path"].as_str().unwrap().to_string();
+    let remote_url = before.rows[0]["remote_url"].as_str().unwrap().to_string();
+    let updated_before = before.rows[0]["updated_at"].as_i64().unwrap();
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let noop: HarvestBatchResponse = client
+        .post_json(
+            "/v1/harvest",
+            &HarvestBatchRequest {
+                repo: Some(RepoMeta {
+                    id: repo_id,
+                    root_path,
+                    remote_url,
+                }),
+                events: vec![],
+                watermarks: vec![],
+            },
+        )
+        .await
+        .expect("no-op harvest succeeds");
+    assert_eq!(noop.inserted, 0);
+    assert_eq!(noop.updated, 0);
+
+    let after: SqlQueryResponse = client
+        .post_json(
+            "/v1/sql",
+            &SqlQueryRequest {
+                sql: "SELECT updated_at FROM repos LIMIT 1".to_string(),
+                max_rows: 5,
+            },
+        )
+        .await
+        .expect("query repos after noop");
+    let updated_after = after.rows[0]["updated_at"].as_i64().unwrap();
+    assert_eq!(
+        updated_before, updated_after,
+        "no-op harvest must not write to repos table while idle"
     );
 
     server_handle.abort();

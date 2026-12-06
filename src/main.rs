@@ -2,17 +2,18 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use sophie::client::SophieClient;
-use sophie::harvest::git::harvest_git;
-use sophie::harvest::github::harvest_github_prs;
-use sophie::harvest::t3::harvest_t3_sessions;
-use sophie::harvest::{HarvestOptions, resolve_repo_meta};
-use sophie::server::{self, DEFAULT_LISTEN, default_data_dir};
+use sophie::harvest::sessions::SessionPaths;
+use sophie::harvest::{
+    HarvestOptions, discover_git_repos, fetch_tracked_repo_roots, harvest_repo, resolve_repo_meta,
+};
+use sophie::server::{
+    self, DEFAULT_HARVEST_INTERVAL_SECS, DEFAULT_LISTEN, ServerOptions, default_data_dir,
+};
 use sophie::types::{
-    CodifyRequest, CodifyResponse, FeedbackRequest, FeedbackResponse, HarvestBatchRequest,
-    HarvestBatchResponse, LearnRequest, LearnResponse, PendingRequest, PendingResponse,
-    RecallRequest, RecallResponse, SearchRequest, SearchResponse, SqlQueryRequest,
-    SqlQueryResponse, StatusRequest, StatusResponse, SupersedeRequest, SupersedeResponse,
-    WatermarkGetRequest, WatermarkResponse, authority,
+    CodifyRequest, CodifyResponse, FeedbackRequest, FeedbackResponse, LearnRequest, LearnResponse,
+    PendingRequest, PendingResponse, RecallRequest, RecallResponse, SearchRequest, SearchResponse,
+    SqlQueryRequest, SqlQueryResponse, StatusRequest, StatusResponse, SupersedeRequest,
+    SupersedeResponse, authority,
 };
 
 #[derive(Parser)]
@@ -45,25 +46,41 @@ enum Commands {
         /// Listen address (`host:port`).
         #[arg(long, default_value = DEFAULT_LISTEN)]
         listen: String,
+        /// Periodic background harvest interval in seconds (`0` disables background harvesting).
+        #[arg(
+            long,
+            env = "SOPHIE_HARVEST_INTERVAL_SECS",
+            default_value_t = DEFAULT_HARVEST_INTERVAL_SECS
+        )]
+        harvest_interval: u64,
+        /// Extra repository paths or parent workspace directories to scan for git repos (repeatable).
+        #[arg(long = "watch", env = "SOPHIE_WATCH_DIRS", value_delimiter = ',')]
+        watch_dirs: Vec<PathBuf>,
     },
 
     /// Run a standard stdio MCP server bridged to `sophie serve`'s native `bebox` `/mcp` endpoint.
     Mcp,
 
-    /// Deterministically harvest git commits, GitHub PRs/reviews, and T3 Code session steers.
+    /// Deterministically harvest git commits, GitHub PRs/reviews, and local coding-agent sessions.
     Harvest {
         /// Path inside the target git repository.
         #[arg(long, default_value = ".")]
         repo: PathBuf,
+        /// Auto-discover and harvest all tracked repos, local agent workspaces, and `--watch` directories.
+        #[arg(long)]
+        all: bool,
+        /// Extra repository paths or parent workspace directories to include with `--all` (repeatable).
+        #[arg(long = "watch", env = "SOPHIE_WATCH_DIRS", value_delimiter = ',')]
+        watch_dirs: Vec<PathBuf>,
         /// Skip git commit harvesting.
         #[arg(long)]
         no_git: bool,
         /// Skip GitHub PR description & review harvesting.
         #[arg(long)]
         no_pr: bool,
-        /// Skip T3 Code local session log harvesting.
+        /// Skip local coding-agent session log harvesting (Claude Code, Codex, Antigravity, OpenCode, T3 Code).
         #[arg(long)]
-        no_t3: bool,
+        no_sessions: bool,
         /// Maximum items per source per run.
         #[arg(long, default_value_t = 50)]
         limit: usize,
@@ -105,7 +122,7 @@ enum Commands {
         json: bool,
     },
 
-    /// Search the L2 lossless raw_events log (PRs, commits, and all T3 session messages) via BM25.
+    /// Search the L2 lossless raw_events log (PRs, commits, and all local agent session messages) via BM25.
     Search {
         /// Keyword search query (BM25).
         query: Option<String>,
@@ -274,39 +291,68 @@ async fn run(
     autostart: bool,
 ) -> Result<(), String> {
     match command {
-        Commands::Serve { listen } => {
+        Commands::Serve {
+            listen,
+            harvest_interval,
+            watch_dirs,
+        } => {
             tracing_subscriber::fmt()
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::try_from_default_env()
                         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
                 )
                 .init();
-            server::run_server(data_dir, listen).await
+            server::run_server_with_options(
+                data_dir,
+                listen,
+                ServerOptions {
+                    harvest_interval_secs: harvest_interval,
+                    watch_dirs,
+                    ..ServerOptions::default()
+                },
+            )
+            .await
         }
         Commands::Mcp => sophie::mcp_stdio::run_stdio_bridge(url, data_dir, autostart).await,
         Commands::Harvest {
             repo,
+            all,
+            watch_dirs,
             no_git,
             no_pr,
-            no_t3,
+            no_sessions,
             limit,
             full,
             json,
         } => {
             let client = SophieClient::new(url, data_dir, autostart);
-            run_harvest(
-                &client,
-                HarvestOptions {
-                    repo_path: repo,
-                    include_git: !no_git,
-                    include_pr: !no_pr,
-                    include_t3: !no_t3,
+            if all {
+                run_harvest_all(
+                    &client,
+                    watch_dirs,
+                    !no_git,
+                    !no_pr,
+                    !no_sessions,
                     limit,
                     full,
-                },
-                json,
-            )
-            .await
+                    json,
+                )
+                .await
+            } else {
+                run_harvest(
+                    &client,
+                    HarvestOptions {
+                        repo_path: repo,
+                        include_git: !no_git,
+                        include_pr: !no_pr,
+                        include_sessions: !no_sessions,
+                        limit,
+                        full,
+                    },
+                    json,
+                )
+                .await
+            }
         }
         Commands::Recall {
             query,
@@ -618,107 +664,113 @@ async fn run_harvest(
     opts: HarvestOptions,
     json_out: bool,
 ) -> Result<(), String> {
-    let repo = resolve_repo_meta(&opts.repo_path)?;
-    client.ensure_running().await?;
-
-    let mut all_events = Vec::new();
-    let mut all_watermarks = Vec::new();
-    let mut notes = Vec::new();
-
-    // 1. GitHub PRs & human reviews (Authority 1)
-    if opts.include_pr {
-        let wm = if opts.full {
-            None
-        } else {
-            fetch_watermark(client, &format!("gh_pr:{}", repo.id)).await
-        };
-        let res = harvest_github_prs(&repo, wm.as_deref(), opts.limit)?;
-        if let Some(n) = res.note {
-            notes.push(n);
-        }
-        all_events.extend(res.events);
-        if let Some(w) = res.watermark {
-            all_watermarks.push(w);
-        }
-    }
-
-    // 2. Git commits — ALL commit types (Authority 2)
-    if opts.include_git {
-        let wm = if opts.full {
-            None
-        } else {
-            fetch_watermark(client, &format!("git:{}", repo.id)).await
-        };
-        let res = harvest_git(&repo, wm.as_deref(), opts.limit)?;
-        if let Some(n) = res.note {
-            notes.push(n);
-        }
-        all_events.extend(res.events);
-        if let Some(w) = res.watermark {
-            all_watermarks.push(w);
-        }
-    }
-
-    // 3. T3 Code unified local session logs (Authority 3)
-    if opts.include_t3 {
-        let wm = if opts.full {
-            None
-        } else {
-            fetch_watermark(client, &format!("t3:{}", repo.id)).await
-        };
-        let res = harvest_t3_sessions(&repo, wm.as_deref(), opts.limit)?;
-        if let Some(n) = res.note {
-            notes.push(n);
-        }
-        all_events.extend(res.events);
-        if let Some(w) = res.watermark {
-            all_watermarks.push(w);
-        }
-    }
-
-    let resp: HarvestBatchResponse = client
-        .post_json(
-            "/v1/harvest",
-            &HarvestBatchRequest {
-                repo: Some(repo.clone()),
-                events: all_events,
-                watermarks: all_watermarks,
-            },
-        )
-        .await?;
-
+    let summary = harvest_repo(client, opts).await?;
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "repo": repo,
-                "result": resp,
-                "notes": notes,
-            }))
-            .unwrap()
-        );
+        println!("{}", serde_json::to_string_pretty(&summary).unwrap());
     } else {
         println!(
             "Harvested `{}`: {} new, {} updated ({} total received, {} watermarks saved)",
-            repo.id, resp.inserted, resp.updated, resp.total_received, resp.watermarks_saved
+            summary.repo.id,
+            summary.result.inserted,
+            summary.result.updated,
+            summary.result.total_received,
+            summary.result.watermarks_saved
         );
-        for note in notes {
+        for note in summary.notes {
             println!("  note: {note}");
         }
     }
     Ok(())
 }
 
-async fn fetch_watermark(client: &SophieClient, key: &str) -> Option<String> {
-    let resp: Result<WatermarkResponse, String> = client
-        .post_json(
-            "/v1/watermarks/get",
-            &WatermarkGetRequest {
-                key: key.to_string(),
+#[allow(clippy::too_many_arguments)]
+async fn run_harvest_all(
+    client: &SophieClient,
+    watch_dirs: Vec<PathBuf>,
+    include_git: bool,
+    include_pr: bool,
+    include_sessions: bool,
+    limit: usize,
+    full: bool,
+    json_out: bool,
+) -> Result<(), String> {
+    client.ensure_running().await?;
+    let tracked = fetch_tracked_repo_roots(client).await;
+    let repos = tokio::task::spawn_blocking(move || {
+        let session_paths = SessionPaths::detect();
+        discover_git_repos(&tracked, &watch_dirs, Some(&session_paths))
+    })
+    .await
+    .map_err(|e| format!("repo discovery task panicked: {e}"))?;
+
+    if repos.is_empty() {
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({ "repos": [], "errors": [] }))
+                    .unwrap()
+            );
+        } else {
+            println!("No git repositories discovered (pass `--watch <dir>` or run `sophie harvest --repo <path>`).");
+        }
+        return Ok(());
+    }
+
+    let mut summaries = Vec::new();
+    let mut errors = Vec::new();
+    for repo_path in repos {
+        match harvest_repo(
+            client,
+            HarvestOptions {
+                repo_path: repo_path.clone(),
+                include_git,
+                include_pr,
+                include_sessions,
+                limit,
+                full,
             },
         )
-        .await;
-    resp.ok().and_then(|r| r.cursor)
+        .await
+        {
+            Ok(summary) => {
+                if !json_out {
+                    println!(
+                        "Harvested `{}`: {} new, {} updated ({} total received, {} watermarks saved)",
+                        summary.repo.id,
+                        summary.result.inserted,
+                        summary.result.updated,
+                        summary.result.total_received,
+                        summary.result.watermarks_saved
+                    );
+                    for note in &summary.notes {
+                        println!("  note: {note}");
+                    }
+                }
+                summaries.push(summary);
+            }
+            Err(err) => {
+                if !json_out {
+                    eprintln!("warning: failed harvesting `{}`: {err}", repo_path.display());
+                }
+                errors.push(serde_json::json!({
+                    "path": repo_path.display().to_string(),
+                    "error": err,
+                }));
+            }
+        }
+    }
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "repos": summaries,
+                "errors": errors,
+            }))
+            .unwrap()
+        );
+    }
+    Ok(())
 }
 
 /// Resolves `--repo`: if omitted, detects from current directory; if a path exists on disk,
