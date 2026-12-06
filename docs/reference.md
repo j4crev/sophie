@@ -1,0 +1,407 @@
+# `sophie` CLI & MCP Reference
+
+Complete reference for every `sophie` command, flag, environment variable, and MCP tool—what each option does, its default, and when you'd want to use it.
+
+Run `sophie --help` or `sophie <command> --help` for built-in usage output.
+
+---
+
+## Table of Contents
+
+- [Conventions & Environment Variables](#conventions--environment-variables)
+- [Global Flags](#global-flags)
+- **Server & MCP**
+  - [`sophie serve`](#sophie-serve)
+  - [`sophie mcp`](#sophie-mcp)
+- **Harvesting & Triage**
+  - [`sophie harvest`](#sophie-harvest)
+  - [`sophie pending`](#sophie-pending)
+- **Querying Memory (L0 → L1 → L2)**
+  - [`sophie recall`](#sophie-recall)
+  - [`sophie search`](#sophie-search)
+  - [`sophie sql`](#sophie-sql)
+- **Recording, Hardening & Maintenance**
+  - [`sophie learn`](#sophie-learn)
+  - [`sophie codify`](#sophie-codify)
+  - [`sophie supersede`](#sophie-supersede)
+  - [`sophie feedback`](#sophie-feedback)
+  - [`sophie status`](#sophie-status)
+- [MCP Tool Mapping (including CoW Branches)](#mcp-tool-mapping-including-cow-branches)
+
+---
+
+## Conventions & Environment Variables
+
+- **Auto-starting local server:** Every client command (`harvest`, `recall`, `search`, `sql`, `pending`, `learn`, `codify`, `supersede`, `feedback`, `status`, and `mcp`) pings `<url>/health`. If `--url` points to `127.0.0.1` or `localhost` and `sophie serve` isn't running, `sophie` spawns it detached in the background automatically unless `--no-autostart` is passed. Remote `--url` targets are never auto-started.
+- **Repository resolution (`--repo`):** When omitted, most commands detect the git repository from the current working directory and derive its canonical slug (`owner/repo` from `origin`, or `local/<dirname>` if no remote exists). Passing a local path resolves its git slug; passing a slug like `j4crev/rodedb` directly queries that repo from anywhere.
+- **Path matching (`--path` / `-p`):** Repeatable. Supports exact repo-relative paths (`src/wal.rs`), directory prefixes (`src/wal`), and globs (`src/wal*.rs`, `consensus/src/**`, `.github/workflows/*.yml`).
+- **Authority tiers (`--authority`):** Lower numbers win on conflict: `0` = `manual`, `1` = `pr` (PR descriptions & human review comments), `2` = `git_commit`, `3` = `session` (T3 Code session steers/messages).
+- **Machine-readable output (`--json`):** Available on all client commands for scripting and agent consumption.
+
+### Environment Variables
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `SOPHIE_URL` | `http://127.0.0.1:47291` | Default server base URL (`--url`). Set this to point a laptop CLI at a remote/shared `sophie serve` host. |
+| `SOPHIE_DATA_DIR` | `$XDG_DATA_HOME/sophie` or `~/.local/share/sophie` | Directory for the global `rodedb` database (`--data-dir`). |
+| `T3_STATE_DB` | `~/.t3/userdata/statev2.sqlite` | Override path to T3 Code's local SQLite state database for read-only session harvesting. |
+| `RUST_LOG` | `info` | Log filter used by `sophie serve` (e.g., `RUST_LOG=debug sophie serve`). |
+
+---
+
+## Global Flags
+
+Accepted before or after any subcommand.
+
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--url <URL>` | string | `http://127.0.0.1:47291` (`SOPHIE_URL`) | Base URL of the `sophie` HTTP + `/mcp` server. |
+| `--data-dir <PATH>` | path | `~/.local/share/sophie` (`SOPHIE_DATA_DIR`) | Directory storing the global `rodedb` database (`<dir>/sql`). Used by `serve` and local auto-start. |
+| `--no-autostart` | bool | `false` | Fail immediately if the server isn't reachable instead of spawning a background `sophie serve` process. Useful in CI or when managing `sophie.service` strictly via `systemd`. |
+
+---
+
+## `sophie serve`
+
+Runs the embedded `bebox` HTTP + native Streamable HTTP `/mcp` server over the global `rodedb` store.
+
+**Why use it:** Run persistently via `systemd --user` or `launchd` so MCP clients always find `sophie` running with warm caches, or bind on a VPS/private network to share one `sophie` instance across machines.
+
+```sh
+# Default local daemon
+sophie serve
+
+# Custom port and data directory
+sophie serve --listen 127.0.0.1:48000 --data-dir /srv/sophie
+```
+
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--listen <ADDR>` | string | `127.0.0.1:47291` | TCP `host:port` to bind for HTTP (`/v1/*`, `/health`) and native `/mcp`. |
+
+---
+
+## `sophie mcp`
+
+Runs a JSON-RPC 2.0 MCP server over `stdin`/`stdout` bridged to `sophie serve`'s native `bebox` `/mcp` endpoint.
+
+**Why use it:** Connects `sophie` directly into MCP hosts (T3 Code, Claude Code, Codex, Cursor) regardless of whether the host speaks MCP `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`, or `2026-07-28`. Exposes all 9 `sophie_*` tools plus all 4 `bebox` Ephemeral CoW Branch tools.
+
+```sh
+# Typically configured in your MCP host rather than run interactively:
+# command: "/home/dev/.local/bin/sophie", args: ["mcp"]
+sophie mcp
+```
+
+Takes no subcommand-specific flags (honors global `--url`, `--data-dir`, and `--no-autostart`).
+
+---
+
+## `sophie harvest`
+
+Deterministically sweeps new signals from GitHub PRs/reviews (via `gh`), all git commits, and T3 Code's local session database into `raw_events`. Incremental via saved watermarks—zero LLM calls and zero API keys.
+
+**Why use it:** Wire into a `runOnSettle` project script, git hook, or cron so every commit, PR review, and session message is captured automatically without agents having to remember.
+
+```sh
+# Incremental harvest of the current repo (all 3 sources)
+sophie harvest
+
+# Harvest a specific repo
+sophie harvest --repo /home/dev/code/rodedb
+
+# Backfill deeper history ignoring saved watermarks (e.g., first setup or after a parser upgrade)
+sophie harvest --repo /home/dev/code/rodedb --full --limit 200
+
+# Offline mode: git + local T3 sessions only, skip GitHub API calls
+sophie harvest --no-pr
+```
+
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--repo <PATH>` | path | `.` | Path inside the target git repository to harvest. |
+| `--no-git` | bool | `false` | Skip git commit harvesting. |
+| `--no-pr` | bool | `false` | Skip GitHub PR description & review harvesting (`gh`). Useful offline or for local-only repos. |
+| `--no-t3` | bool | `false` | Skip T3 Code local session log harvesting (`statev2.sqlite`). Useful in CI where no T3 DB exists. |
+| `--limit <N>` | integer | `50` | Maximum items fetched per source in a single run. |
+| `--full` | bool | `false` | Ignore saved watermarks and re-scan the latest `--limit` items per source (existing event statuses like `processed`/`dismissed` are preserved). |
+| `--json` | bool | `false` | Print structured JSON summary (`repo`, `result`, `notes`). |
+
+---
+
+## `sophie pending`
+
+Lists uncodified harvested signals (`status = 'pending'`) ordered by truth precedence (**Authority 1 PRs → Authority 2 git commits → Authority 3 session steers**), along with automatic **conflict hints** whenever a PR overlaps a session steer's branch or file paths.
+
+**Why use it:** Starting point for a manual or scheduled retro pass—lets you or an agent triage what's worth distilling into L0 `lessons` or hardening into tests/CI/scripts, and dismiss low-signal noise.
+
+```sh
+# Review pending items for the current repo
+sophie pending
+
+# Review across all tracked repos
+sophie pending --all --limit 80
+
+# Focus only on high-authority PR review comments
+sophie pending --all --source pr_review
+```
+
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--repo <PATH\|ID>` | string | current dir | Filter to a specific repo path or canonical ID (`owner/repo`). |
+| `--all` | bool | `false` | Show pending events across all tracked repositories. |
+| `--source <KIND>` | string | none | Filter by `pr_description`, `pr_review`, `git_commit`, or `session_steer`. |
+| `--limit <N>` | integer | `40` | Maximum pending events to return (capped at 200). |
+| `--json` | bool | `false` | Print machine-readable JSON including `conflict_hints` and `precedence_rule`. |
+
+---
+
+## `sophie recall`
+
+Retrieves **L0** active/codified `lessons` and `dead_end`s (automatically excluding `superseded` and `dismissed` entries), ranked by BM25 relevance, file path match, authority, net helpfulness votes, and recall frequency—alongside **L1** high-scent pointers into matching `raw_events`.
+
+**Why use it:** Run right before editing unfamiliar or sensitive subsystems. All arguments are optional: pass a keyword query when you know the topic, `--path` when you want file-scoped warnings for *unknown unknowns* you wouldn't know to search for, or neither for a repo overview.
+
+```sh
+# Top lessons for the current repo + global rules
+sophie recall
+
+# Keyword search (BM25) + L1 raw-event scent
+sophie recall "wal recovery"
+
+# Unknown-unknowns check for specific file(s) before editing
+sophie recall --path .github/workflows/release.yml
+sophie recall "raft compaction" --repo j4crev/dimedb -p consensus/src/node.rs
+
+# L0 lessons only (no L1 raw-event scent pointers)
+sophie recall "unsafe" --scent-limit 0
+```
+
+| Arg / Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `[QUERY]` | string | none | Optional keyword query searched against `lessons` and L1 `raw_events` via `rodedb` BM25. |
+| `--repo <PATH\|ID>` | string | current dir | Scope recall to a repo path or canonical ID (`owner/repo`). |
+| `--all` | bool | `false` | Recall across every tracked repository instead of scoping to one repo. |
+| `-p, --path <PATH>` | string (repeatable) | `[]` | Repo-relative file path(s) being edited or investigated. Strongly boosts matching path/glob lessons, demotes unrelated path-scoped lessons, and surfaces L1 scent for events touching those files. |
+| `--no-global` | bool | `false` | Exclude `scope = 'global'` cross-repo lessons. |
+| `--no-codified` | bool | `false` | Show only uncodified `active` lessons (useful when looking for pitfalls that still need tests/CI). |
+| `--limit <N>` | integer | `15` | Maximum L0 lessons to return (capped at 100). |
+| `--scent-limit <N>` | integer | `5` | Maximum L1 raw-event scent pointers to include alongside lessons (`0` disables, capped at 25). |
+| `--json` | bool | `false` | Print machine-readable JSON (`lessons`, `total_matched`, `related_events`). |
+
+---
+
+## `sophie search`
+
+Full-text BM25 + metadata search directly across the **L2** lossless `raw_events` log (PR descriptions/reviews, all git commits, and *all* harvested T3 session messages—including `pending`, `processed`, and `archived` non-steer messages).
+
+**Why use it:** When L0 `recall` doesn't have the full detail—or when an L1 scent pointer catches your eye—use `search` to retrieve verbatim historical context without waiting for anything to be distilled into a lesson.
+
+```sh
+# Search all history in the current repo
+sophie search "SIEVE eviction"
+
+# Search across all repos for past PR reviews mentioning auth
+sophie search "admin token" --all --source pr_review
+
+# Find historical events touching a specific file
+sophie search --repo j4crev/dimedb -p consensus/src/node.rs
+```
+
+| Arg / Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `[QUERY]` | string | none | Keyword query searched via `rodedb` BM25 over title, body, and paths. |
+| `--repo <PATH\|ID>` | string | current dir | Scope search to a repo path or canonical ID. |
+| `--all` | bool | `false` | Search across all repositories. |
+| `--source <KIND>` | string | none | Filter by `pr_description`, `pr_review`, `git_commit`, `session_steer`, or `session_message`. |
+| `-p, --path <PATH>` | string (repeatable) | `[]` | Boost/filter events that touched the given file path(s). |
+| `--include-dismissed` | bool | `false` | Include events previously marked `dismissed`. |
+| `--limit <N>` | integer | `20` | Maximum events to return (capped at 100). |
+| `--json` | bool | `false` | Print machine-readable JSON (`events`, `total_matched`). |
+
+---
+
+## `sophie sql`
+
+Runs a strictly read-only SQL query (`SELECT`, `WITH`, or `EXPLAIN`) directly over `sophie`'s `rodedb` store. Supports full `rodedb` SQL including `GROUP BY`, joins, JSONB operators, `WHERE search_text MATCH '...'`, and `BM25(search_text, '...')`.
+
+**Why use it:** Gives frontier models and power users arbitrary ad-hoc analytics, timeline reconstruction, and multi-condition queries over the lossless L2 event log and L0 lessons—with hard read-only guardrails rejecting any writes, DDL, or chained statements.
+
+```sh
+# Breakdown of harvested events by source and status
+sophie sql "SELECT source_kind, status, COUNT(*) AS n FROM raw_events GROUP BY source_kind, status ORDER BY n DESC"
+
+# BM25 full-text query with date/repo filtering
+sophie sql "SELECT id, repo_id, title, BM25(search_text, 'raft snapshot') AS score
+            FROM raw_events
+            WHERE search_text MATCH 'raft snapshot'
+            ORDER BY score DESC LIMIT 10"
+
+# Inspect hottest L0 lessons by recall count
+sophie sql "SELECT id, title, recall_count, status FROM lessons ORDER BY recall_count DESC LIMIT 10" --json
+```
+
+**Available tables:**
+- `raw_events(id, repo_id, source_kind, authority, signal_kind, title, body, search_text, branch, durable_ref, paths, status, occurred_at, ingested_at)`
+- `lessons(id, scope, repo_id, kind, authority, title, body, search_text, paths, durable_ref, status, superseded_by, codified_kind, codified_path, codified_commit, helpful_count, harmful_count, created_at, updated_at, recall_count, last_recalled_at)`
+- `repos(id, root_path, remote_url, updated_at)`
+- `watermarks(key, cursor, updated_at)`
+
+| Arg / Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `<SQL>` | string (required) | — | Single read-only SQL statement (`SELECT`, `WITH`, or `EXPLAIN`). Write/DDL keywords and multi-statement `;` chains are rejected with HTTP 400. |
+| `--max-rows <N>` | integer | `100` | Maximum rows returned (hard cap `500`; sets `truncated: true` if exceeded). |
+| `--json` | bool | `false` | Print structured JSON (`rows`, `row_count`, `truncated`). |
+
+---
+
+## `sophie learn`
+
+Saves a distilled, self-contained L0 lesson or `dead_end` (idempotent on `(scope, repo, kind, title)`). Can atomically mark consumed pending events as `processed` and retire conflicting older lessons via `--supersedes`.
+
+**Why use it:** Call in real time whenever you hit a subtle pitfall, establish an architectural rule, rule out a `dead_end`, or distill a PR decision during a retro. Keep L0 crisp—save zero-hop invariants rather than routine summaries that already live in L2.
+
+```sh
+# Repo-scoped rule backed by a PR decision, consuming raw events
+sophie learn \
+  --repo j4crev/rodedb \
+  --kind rule \
+  --authority 1 \
+  --path "src/engine.rs" --path "src/store.rs" \
+  --ref "https://github.com/j4crev/rodedb/pull/4" \
+  --consume pr_5adbcb9c589f17c8 \
+  --title "rodedb CoW branches must share refcounted StoreSnapshot pins" \
+  --body "Pin StoreSnapshot via SnapshotTracker::pin/unpin, layer writes in the 3-way overlay, and never fsync WAL."
+
+# Global cross-repo rule overriding an older lesson
+sophie learn --global --kind rule --authority 1 \
+  --path ".github/workflows/*.yml" \
+  --supersedes les_old1234567890 \
+  --title "Never reference secrets.* directly in GitHub Actions step-level if:" \
+  --body "Pass the secret check through env: in an earlier step and gate downstream steps on step outputs."
+```
+
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--title <TEXT>` | string (required) | — | Short imperative headline (also part of the deterministic lesson ID hash). |
+| `--body <TEXT>` | string (required) | — | Self-contained actionable guidance, rationale, or failure mode. |
+| `--repo <PATH\|ID>` | string | current dir | Target repo path or canonical ID (ignored when `--global` is set). |
+| `--global` | bool | `false` | Store as a cross-repo lesson (`scope = 'global'`), recalled across every repository. |
+| `--kind <KIND>` | enum | `rule` | Memory type: `rule`, `dead_end`, `decision`, or `pitfall`. |
+| `--authority <0..3>` | integer | `0` | Truth tier: `0` = manual, `1` = PR review/desc, `2` = git commit, `3` = session steer. On update of an existing lesson, higher authority (lower number) is preserved. |
+| `-p, --path <GLOB>` | string (repeatable) | `[]` | Repo-relative file path(s) or glob pattern(s) this lesson applies to. |
+| `--ref <REF>` | string | `""` | Optional durable PR URL or git commit SHA (never store ephemeral local T3 thread IDs). |
+| `--consume <EVENT_ID>` | string (repeatable) | `[]` | Mark the specified pending `raw_events` IDs as `processed` atomically. |
+| `--supersedes <LESSON_ID>` | string (repeatable) | `[]` | Mark older conflicting lesson ID(s) as `superseded` pointing to this lesson. |
+| `--json` | bool | `false` | Print machine-readable JSON (`lesson`, `consumed_events`, `superseded_lessons`). |
+
+---
+
+## `sophie codify`
+
+Marks an L0 lesson as permanently hardened (`status = 'codified'`) and records the durable repo artifact that enforces it.
+
+**Why use it:** Tracks the core flywheel goal—turning soft prose rules into deterministic code (`test`, `script`, `ci`, `skill`, or `doc`) so errors become structurally impossible and `sophie status` reflects your real codification ratio.
+
+```sh
+sophie codify les_269e508a824afe2d \
+  --kind ci \
+  --path .github/workflows/release.yml \
+  --commit 83122fd9ab28efe5ded3d439f29e4cd159e70386
+```
+
+| Arg / Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `<LESSON_ID>` | string (required) | — | Lesson ID (`les_...`) to mark codified. |
+| `--kind <KIND>` | enum (required) | — | Guardrail kind: `test`, `script`, `ci`, `skill`, or `doc`. |
+| `--path <PATH>` | string (required) | — | Repo-relative path to the test, script, CI workflow, skill, or doc file. |
+| `--commit <SHA>` | string | `""` | Optional commit SHA where the guardrail landed. |
+| `--json` | bool | `false` | Print machine-readable JSON (`lesson`). |
+
+---
+
+## `sophie supersede`
+
+Retires an older or conflicting lesson (`status = 'superseded'`, `superseded_by = <new_id>`) so it is immediately excluded from future `sophie recall` calls.
+
+**Why use it:** When a later PR decision or architecture change invalidates an earlier lesson and you didn't pass `--supersedes` during `sophie learn`.
+
+```sh
+sophie supersede les_old_brainstorm les_winning_pr_decision
+```
+
+| Arg / Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `<OLD_LESSON_ID>` | string (required) | — | Lesson ID being retired. |
+| `<NEW_LESSON_ID>` | string (required) | — | Winning replacement lesson ID. |
+| `--json` | bool | `false` | Print machine-readable JSON (`old_lesson_id`, `new_lesson_id`, `updated`). |
+
+---
+
+## `sophie feedback`
+
+Records `helpful`, `harmful`, or `dismiss` feedback on a lesson, or dismisses noisy pending `raw_events`.
+
+**Why use it:** Keeps L0 memory sharp over time—helpful votes boost proven lessons in `recall`, harmful votes demote misleading ones (weighted `-2×`), and `dismiss` removes obsolete lessons or low-signal pending events from retros.
+
+```sh
+# Upvote a lesson that saved you from a bug
+sophie feedback --lesson les_269e508a824afe2d --vote helpful
+
+# Downvote a misleading lesson
+sophie feedback --lesson les_abc123 --vote harmful
+
+# Dismiss noisy pending events during a retro
+sophie feedback --vote dismiss --event t3_111 --event t3_222
+```
+
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--vote <VOTE>` | enum (required) | — | `helpful` (increments `helpful_count`), `harmful` (increments `harmful_count`), or `dismiss` (sets status to `dismissed`). |
+| `--lesson <LESSON_ID>` | string | none | Lesson ID to rate or dismiss. |
+| `--event <EVENT_ID>` | string (repeatable) | `[]` | Pending `raw_events` ID(s) to mark `dismissed` (applied when `--vote dismiss`). |
+| `--json` | bool | `false` | Print machine-readable JSON (`lesson_updated`, `events_dismissed`). |
+
+---
+
+## `sophie status`
+
+Shows global or per-repo flywheel metrics: tracked repositories, harvested & pending events, active/codified/dead-end/superseded lessons, and overall **codification ratio** (`codified / (active + codified)`).
+
+**Why use it:** Quick health check of `sophie serve` and progress check on how much of your engineering memory has been hardened into permanent code/CI guardrails.
+
+```sh
+# Global metrics across all repos
+sophie status --all
+
+# Metrics for a single repository
+sophie status --repo j4crev/rodedb
+```
+
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--repo <PATH\|ID>` | string | none | Filter metrics to a specific repo path or canonical ID. |
+| `--all` | bool | `false` | Explicitly show global metrics across all repositories. |
+| `--json` | bool | `false` | Print machine-readable JSON (`StatusResponse`). |
+
+---
+
+## MCP Tool Mapping (including CoW Branches)
+
+Every query and write command is exposed natively over `bebox`'s `/mcp` endpoint (and bridged via `sophie mcp`), plus 4 Ephemeral CoW Branch tools from `bebox v0.7.0`:
+
+| MCP Tool | Equivalent CLI | Read-Only | Purpose |
+| :--- | :--- | :---: | :--- |
+| `sophie_recall` | `sophie recall` | Yes | L0 hot lessons + L1 raw-event scent pointers |
+| `sophie_search` | `sophie search` | Yes | L2 BM25 search across all `raw_events` |
+| `sophie_sql` | `sophie sql` | Yes | L2 strictly read-only SQL over `rodedb` |
+| `sophie_pending` | `sophie pending` | Yes | Uncodified pending queue + PR-vs-session conflict hints |
+| `sophie_learn` | `sophie learn` | No | Save L0 rule / `dead_end`, consume events, supersede old lessons |
+| `sophie_codify` | `sophie codify` | No | Mark lesson hardened (`test`, `script`, `ci`, `skill`, `doc`) |
+| `sophie_supersede` | `sophie supersede` | No | Retire an older lesson in favor of a higher-authority one |
+| `sophie_feedback` | `sophie feedback` | No | Vote `helpful`/`harmful` or `dismiss` lessons/events |
+| `sophie_status` | `sophie status` | Yes | Global or per-repo flywheel metrics & codification ratio |
+| `branch_create` | — | No | Fork 1+ isolated CoW branches over `rodedb` in microseconds (`ttl_secs`, `from_branch`) |
+| `branch_call` | — | No | Execute a single inner MCP tool or an ordered sequential batch (`calls: [...]`) inside a branch in one round-trip |
+| `branch_diff` | — | Yes | Inspect structured `[sql]` row puts/deletes produced inside a branch |
+| `branch_rm` | — | No | Destroy an ephemeral branch and release its snapshot pins immediately |

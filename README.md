@@ -66,8 +66,9 @@ Running any CLI command automatically starts `sophie serve` in the background on
 # Pull PRs/reviews, all git commits, and T3 Code sessions incrementally
 sophie harvest --repo /path/to/repo
 
-# Recall L0 lessons + L1 raw-event scent for files you're about to edit
-sophie recall "wal recovery" --repo /path/to/repo --path src/wal.rs
+# Recall L0 lessons + L1 raw-event scent (all arguments are optional)
+sophie recall "wal recovery"
+sophie recall --path src/wal.rs   # optional: boost lessons & scent tied to specific file(s)
 
 # Search the L2 lossless event log via BM25
 sophie search "raft compaction" --all
@@ -112,6 +113,7 @@ sophie status --all
 
 ## Documentation
 
+- **[CLI & MCP Reference](docs/reference.md)** — Every `sophie` command, flag, environment variable, and MCP tool—what it does and when to use it.
 - **[Architecture](docs/architecture.md)** — Single-binary `bebox` + `rodedb` design, 3-tier L0/L1/L2 memory hierarchy, truth precedence, schema, read-only SQL guardrails, and Ephemeral CoW Branches.
 
 ## License
