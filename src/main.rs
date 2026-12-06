@@ -47,6 +47,9 @@ enum Commands {
         listen: String,
     },
 
+    /// Run a standard stdio MCP server bridged to `sophie serve`'s native `bebox` `/mcp` endpoint.
+    Mcp,
+
     /// Deterministically harvest git commits, GitHub PRs/reviews, and T3 Code session steers.
     Harvest {
         /// Path inside the target git repository.
@@ -280,6 +283,7 @@ async fn run(
                 .init();
             server::run_server(data_dir, listen).await
         }
+        Commands::Mcp => sophie::mcp_stdio::run_stdio_bridge(url, data_dir, autostart).await,
         Commands::Harvest {
             repo,
             no_git,
