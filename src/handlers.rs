@@ -1243,7 +1243,7 @@ fn compute_pending_hint(
         .map(|r| format!("`{r}`"))
         .unwrap_or_else(|| "tracked repos".to_string());
     let nudge = format!(
-        "sophie has {repo_pending} pending signal(s) ({pr_pending} PR) for {scope}. Do not interrupt the current task; at the end of your reply, briefly offer to run `/sophie-retro` (or a background retro subagent)."
+        "sophie has {repo_pending} pending signal(s) ({pr_pending} PR) for {scope}. Do not interrupt the current task; at the end of your reply, briefly offer to run `/sophie-distill` (or a background distill subagent)."
     );
     Some(PendingHint {
         repo_pending,

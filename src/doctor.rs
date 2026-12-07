@@ -223,7 +223,7 @@ pub async fn run_doctor(base_url: &str, data_dir: &Path) -> DoctorReport {
         .collect();
     if !missing_skills.is_empty() {
         suggestions.push(format!(
-            "Installed harness(es) missing the `/sophie-retro` skill ({}): run `sophie init` to install it.",
+            "Installed harness(es) missing the `/sophie-distill` skill ({}): run `sophie init` to install it.",
             missing_skills.join(", ")
         ));
     }
@@ -323,7 +323,7 @@ pub fn print_doctor(report: &DoctorReport) {
     }
 
     if !report.skills.is_empty() {
-        println!("\nRetro Skills (`/sophie-retro`):");
+        println!("\nDistill Skills (`/sophie-distill`):");
         for s in &report.skills {
             if s.state == HarnessState::NotInstalled {
                 continue;

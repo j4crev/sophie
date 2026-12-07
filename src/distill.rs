@@ -17,7 +17,7 @@ const CLAUDE_ALLOWED_SOPHIE_TOOLS: &str = "mcp__sophie__sophie_pending,mcp__soph
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RetroRunner {
+pub enum DistillRunner {
     Auto,
     Claude,
     Codex,
@@ -26,7 +26,7 @@ pub enum RetroRunner {
     Print,
 }
 
-impl RetroRunner {
+impl DistillRunner {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
@@ -39,7 +39,7 @@ impl RetroRunner {
     }
 }
 
-impl FromStr for RetroRunner {
+impl FromStr for DistillRunner {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
@@ -51,16 +51,16 @@ impl FromStr for RetroRunner {
             "agy" | "antigravity" => Ok(Self::Agy),
             "print" | "prompt" => Ok(Self::Print),
             other => Err(format!(
-                "invalid retro runner `{other}` (expected auto, claude, codex, opencode, agy, or print)"
+                "invalid distill runner `{other}` (expected auto, claude, codex, opencode, agy, or print)"
             )),
         }
     }
 }
 
 #[derive(Debug, Clone)]
-pub struct RetroOptions {
+pub struct DistillOptions {
     pub repo: Option<String>,
-    pub runner: RetroRunner,
+    pub runner: DistillRunner,
     pub model: Option<String>,
     pub if_pending: usize,
     pub if_pr_pending: usize,
@@ -75,11 +75,11 @@ pub struct RetroOptions {
     pub data_dir: PathBuf,
 }
 
-impl Default for RetroOptions {
+impl Default for DistillOptions {
     fn default() -> Self {
         Self {
             repo: None,
-            runner: RetroRunner::Auto,
+            runner: DistillRunner::Auto,
             model: None,
             if_pending: 1,
             if_pr_pending: 0,
@@ -97,7 +97,7 @@ impl Default for RetroOptions {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RetroReport {
+pub struct DistillReport {
     pub repo: Option<String>,
     pub runner: String,
     pub ran: bool,
@@ -123,7 +123,10 @@ pub struct RetroReport {
     pub runner_stderr: Option<String>,
 }
 
-pub async fn run_retro(client: &SophieClient, opts: RetroOptions) -> Result<RetroReport, String> {
+pub async fn run_distill(
+    client: &SophieClient,
+    opts: DistillOptions,
+) -> Result<DistillReport, String> {
     client.ensure_running().await?;
 
     let scope_key = opts.repo.as_deref().unwrap_or("*").to_string();
@@ -134,7 +137,7 @@ pub async fn run_retro(client: &SophieClient, opts: RetroOptions) -> Result<Retr
         && let Some(remaining_secs) =
             cooldown_remaining_secs(&opts.data_dir, &scope_key, opts.cooldown_hours, now_secs)
     {
-        return Ok(RetroReport {
+        return Ok(DistillReport {
             repo: opts.repo,
             runner: opts.runner.as_str().to_string(),
             ran: false,
@@ -195,12 +198,12 @@ pub async fn run_retro(client: &SophieClient, opts: RetroOptions) -> Result<Retr
     let pr_pending_before = count_pr_pending(client, opts.repo.as_deref()).await;
 
     if pending_before == 0 {
-        return Ok(RetroReport {
+        return Ok(DistillReport {
             repo: opts.repo,
             runner: opts.runner.as_str().to_string(),
             ran: false,
             dry_run: opts.dry_run,
-            skipped_reason: Some("no pending events to triage".to_string()),
+            skipped_reason: Some("no pending events to distill".to_string()),
             decayed,
             pending_before: 0,
             pr_pending_before: 0,
@@ -231,7 +234,7 @@ pub async fn run_retro(client: &SophieClient, opts: RetroOptions) -> Result<Retr
                 opts.if_pr_pending
             ));
         }
-        return Ok(RetroReport {
+        return Ok(DistillReport {
             repo: opts.repo,
             runner: opts.runner.as_str().to_string(),
             ran: false,
@@ -250,7 +253,7 @@ pub async fn run_retro(client: &SophieClient, opts: RetroOptions) -> Result<Retr
         });
     }
 
-    let prompt = build_retro_prompt(
+    let prompt = build_distill_prompt(
         opts.repo.as_deref(),
         pending_before,
         pr_pending_before,
@@ -258,10 +261,10 @@ pub async fn run_retro(client: &SophieClient, opts: RetroOptions) -> Result<Retr
         limit,
     );
 
-    if opts.runner == RetroRunner::Print {
-        return Ok(RetroReport {
+    if opts.runner == DistillRunner::Print {
+        return Ok(DistillReport {
             repo: opts.repo,
-            runner: RetroRunner::Print.as_str().to_string(),
+            runner: DistillRunner::Print.as_str().to_string(),
             ran: false,
             dry_run: opts.dry_run,
             skipped_reason: None,
@@ -284,14 +287,14 @@ pub async fn run_retro(client: &SophieClient, opts: RetroOptions) -> Result<Retr
     command_preview.push(program.clone());
     for arg in &args {
         if arg == &prompt {
-            command_preview.push("<retro_prompt>".to_string());
+            command_preview.push("<distill_prompt>".to_string());
         } else {
             command_preview.push(arg.clone());
         }
     }
 
     if opts.dry_run {
-        return Ok(RetroReport {
+        return Ok(DistillReport {
             repo: opts.repo,
             runner: resolved.as_str().to_string(),
             ran: false,
@@ -350,7 +353,7 @@ pub async fn run_retro(client: &SophieClient, opts: RetroOptions) -> Result<Retr
         .ok()
         .map(|r| r.total_pending);
 
-    let report = RetroReport {
+    let report = DistillReport {
         repo: opts.repo,
         runner: resolved.as_str().to_string(),
         ran: true,
@@ -370,7 +373,7 @@ pub async fn run_retro(client: &SophieClient, opts: RetroOptions) -> Result<Retr
 
     if exit_code != 0 && !opts.capture_output {
         return Err(format!(
-            "retro runner `{}` exited with status {exit_code}",
+            "distill runner `{}` exited with status {exit_code}",
             resolved.as_str()
         ));
     }
@@ -399,21 +402,24 @@ async fn count_pr_pending(client: &SophieClient, repo: Option<&str>) -> usize {
     total
 }
 
-pub fn resolve_runner(requested: RetroRunner) -> Result<RetroRunner, String> {
+pub fn resolve_runner(requested: DistillRunner) -> Result<DistillRunner, String> {
     match requested {
-        RetroRunner::Auto => detect_available_runner(&home_dir(), true).ok_or_else(|| {
-            "no supported local coding-agent CLI found on PATH (`claude`, `codex`, `opencode`, `agy`). Use `--runner print` to emit the retro prompt or run `/sophie-retro` inside your coding agent.".to_string()
+        DistillRunner::Auto => detect_available_runner(&home_dir(), true).ok_or_else(|| {
+            "no supported local coding-agent CLI found on PATH (`claude`, `codex`, `opencode`, `agy`). Use `--runner print` to emit the distill prompt or run `/sophie-distill` inside your coding agent.".to_string()
         }),
         other => Ok(other),
     }
 }
 
-pub fn detect_available_runner(home: &Option<PathBuf>, probe_host_path: bool) -> Option<RetroRunner> {
+pub fn detect_available_runner(
+    home: &Option<PathBuf>,
+    probe_host_path: bool,
+) -> Option<DistillRunner> {
     let candidates = [
-        ("claude", RetroRunner::Claude),
-        ("codex", RetroRunner::Codex),
-        ("opencode", RetroRunner::Opencode),
-        ("agy", RetroRunner::Agy),
+        ("claude", DistillRunner::Claude),
+        ("codex", DistillRunner::Codex),
+        ("opencode", DistillRunner::Opencode),
+        ("agy", DistillRunner::Agy),
     ];
     for (bin, runner) in candidates {
         if cli_binary_exists(home.as_deref(), bin, probe_host_path) {
@@ -448,12 +454,12 @@ fn cli_binary_exists(home: Option<&Path>, name: &str, probe_host_path: bool) -> 
 }
 
 pub fn build_runner_command(
-    runner: RetroRunner,
+    runner: DistillRunner,
     prompt: &str,
     model: Option<&str>,
 ) -> (String, Vec<String>) {
     match runner {
-        RetroRunner::Claude => {
+        DistillRunner::Claude => {
             let mut args = vec![
                 "-p".to_string(),
                 prompt.to_string(),
@@ -466,7 +472,7 @@ pub fn build_runner_command(
             }
             ("claude".to_string(), args)
         }
-        RetroRunner::Codex => {
+        DistillRunner::Codex => {
             let mut args = vec![
                 "exec".to_string(),
                 "--skip-git-repo-check".to_string(),
@@ -480,7 +486,7 @@ pub fn build_runner_command(
             args.push(prompt.to_string());
             ("codex".to_string(), args)
         }
-        RetroRunner::Opencode => {
+        DistillRunner::Opencode => {
             let mut args = vec!["run".to_string()];
             if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
                 args.push("-m".to_string());
@@ -489,7 +495,7 @@ pub fn build_runner_command(
             args.push(prompt.to_string());
             ("opencode".to_string(), args)
         }
-        RetroRunner::Agy => {
+        DistillRunner::Agy => {
             let mut args = vec![
                 "-p".to_string(),
                 prompt.to_string(),
@@ -502,11 +508,11 @@ pub fn build_runner_command(
             }
             ("agy".to_string(), args)
         }
-        RetroRunner::Auto | RetroRunner::Print => (String::new(), Vec::new()),
+        DistillRunner::Auto | DistillRunner::Print => (String::new(), Vec::new()),
     }
 }
 
-pub fn build_retro_prompt(
+pub fn build_distill_prompt(
     repo: Option<&str>,
     total_pending: usize,
     pr_pending: usize,
@@ -539,7 +545,7 @@ pub fn build_retro_prompt(
     }
 
     format!(
-        "Run a `sophie` institutional-memory retro pass for {scope_desc}.\n\
+        "Run a `sophie` institutional-memory distillation pass for {scope_desc}.\n\
 Currently pending: {total_pending} signal(s) ({pr_pending} Authority-1 PR, {} episode cluster(s) on first page). Process up to {max_events} pending events in this pass.{cluster_lines}\n\
 Instructions:\n\
 1. Call `sophie_pending` (with `limit: {max_events}`{repo_arg}) and triage by `clusters` and `conflict_hints`.\n\
@@ -547,7 +553,7 @@ Instructions:\n\
 3. Before saving a lesson, call `sophie_recall` on the topic/paths to avoid duplicates and supersede conflicting older lessons via `supersedes`.\n\
 4. Call `sophie_learn` ONLY for durable zero-hop invariants, architectural rules, pitfalls, or confirmed `dead_end`s (set repo-relative `paths`, `authority`, durable PR URL / commit SHA in `durable_ref`, and `consume_event_ids`). Never store ephemeral local thread/session IDs.\n\
 5. Dismiss low-signal churn, transient debugging chatter, or already-covered signals via `sophie_feedback(vote=\"dismiss\", event_ids=[...])` (dismissed/archived events remain searchable in L2).\n\
-6. Do NOT edit repository source files during this retro pass.\n\
+6. Do NOT edit repository source files during this distillation pass.\n\
 7. Output a concise summary: events consumed, lessons saved/superseded, events dismissed, remaining pending count, and up to 3 top `sophie_codify` candidates.",
         pending_resp.clusters.len(),
         repo_arg = repo
@@ -556,7 +562,7 @@ Instructions:\n\
     )
 }
 
-pub fn print_retro_report(report: &RetroReport) {
+pub fn print_distill_report(report: &DistillReport) {
     if report.runner == "print"
         && let Some(prompt) = &report.prompt
     {
@@ -566,7 +572,7 @@ pub fn print_retro_report(report: &RetroReport) {
 
     let scope = report.repo.as_deref().unwrap_or("all repos");
     println!(
-        "sophie retro ({scope}) [runner: {}]{}",
+        "sophie distill ({scope}) [runner: {}]{}",
         report.runner,
         if report.dry_run { " [dry-run]" } else { "" }
     );
@@ -602,7 +608,7 @@ pub fn print_retro_report(report: &RetroReport) {
     if report.dry_run
         && let Some(prompt) = &report.prompt
     {
-        println!("\n--- Retro Prompt Preview ---\n{prompt}");
+        println!("\n--- Distill Prompt Preview ---\n{prompt}");
     }
 }
 
@@ -612,7 +618,7 @@ struct CooldownState {
 }
 
 fn cooldown_file(data_dir: &Path) -> PathBuf {
-    data_dir.join("retro_cooldowns.json")
+    data_dir.join("distill_cooldowns.json")
 }
 
 fn now_unix_secs() -> u64 {
@@ -678,22 +684,34 @@ mod tests {
 
     #[test]
     fn runner_parsing_and_command_construction() {
-        assert_eq!("auto".parse::<RetroRunner>().unwrap(), RetroRunner::Auto);
-        assert_eq!("claude".parse::<RetroRunner>().unwrap(), RetroRunner::Claude);
-        assert_eq!("codex".parse::<RetroRunner>().unwrap(), RetroRunner::Codex);
-        assert_eq!("opencode".parse::<RetroRunner>().unwrap(), RetroRunner::Opencode);
-        assert_eq!("agy".parse::<RetroRunner>().unwrap(), RetroRunner::Agy);
-        assert_eq!("print".parse::<RetroRunner>().unwrap(), RetroRunner::Print);
-        assert!("invalid".parse::<RetroRunner>().is_err());
+        assert_eq!("auto".parse::<DistillRunner>().unwrap(), DistillRunner::Auto);
+        assert_eq!(
+            "claude".parse::<DistillRunner>().unwrap(),
+            DistillRunner::Claude
+        );
+        assert_eq!(
+            "codex".parse::<DistillRunner>().unwrap(),
+            DistillRunner::Codex
+        );
+        assert_eq!(
+            "opencode".parse::<DistillRunner>().unwrap(),
+            DistillRunner::Opencode
+        );
+        assert_eq!("agy".parse::<DistillRunner>().unwrap(), DistillRunner::Agy);
+        assert_eq!(
+            "print".parse::<DistillRunner>().unwrap(),
+            DistillRunner::Print
+        );
+        assert!("invalid".parse::<DistillRunner>().is_err());
 
-        let (prog, args) = build_runner_command(RetroRunner::Claude, "hello", Some("haiku"));
+        let (prog, args) = build_runner_command(DistillRunner::Claude, "hello", Some("haiku"));
         assert_eq!(prog, "claude");
         assert!(args.contains(&"-p".to_string()));
         assert!(args.contains(&"--allowedTools".to_string()));
         assert!(args.contains(&"--model".to_string()));
         assert!(args.contains(&"haiku".to_string()));
 
-        let (prog, args) = build_runner_command(RetroRunner::Codex, "hello", Some("o4-mini"));
+        let (prog, args) = build_runner_command(DistillRunner::Codex, "hello", Some("o4-mini"));
         assert_eq!(prog, "codex");
         assert_eq!(args[0], "exec");
         assert!(args.contains(&"--sandbox".to_string()));
@@ -701,7 +719,7 @@ mod tests {
         assert!(args.contains(&"-m".to_string()));
         assert_eq!(args.last().unwrap(), "hello");
 
-        let (prog, args) = build_runner_command(RetroRunner::Agy, "hello", None);
+        let (prog, args) = build_runner_command(DistillRunner::Agy, "hello", None);
         assert_eq!(prog, "agy");
         assert!(args.contains(&"-p".to_string()));
         assert!(args.contains(&"--mode".to_string()));
@@ -711,7 +729,7 @@ mod tests {
     #[test]
     fn cooldown_file_roundtrip_and_expiration() {
         let dir = std::env::temp_dir().join(format!(
-            "sophie_retro_cd_{}_{}",
+            "sophie_distill_cd_{}_{}",
             std::process::id(),
             now_unix_secs()
         ));

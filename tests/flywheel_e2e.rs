@@ -8,9 +8,9 @@ use hyper_util::client::legacy::{Client, connect::HttpConnector};
 use hyper_util::rt::TokioExecutor;
 use serde_json::{Value, json};
 use sophie::client::SophieClient;
+use sophie::distill::{DistillOptions, DistillRunner, record_cooldown_run, run_distill};
 use sophie::eval::{EvalOptions, run_eval};
 use sophie::harvest::sessions::SessionPaths;
-use sophie::retro::{RetroOptions, RetroRunner, record_cooldown_run, run_retro};
 use sophie::server::{ServerOptions, run_server, run_server_with_options};
 use sophie::types::{
     CodifyRequest, CodifyResponse, DecayPendingRequest, DecayPendingResponse, FeedbackRequest,
@@ -852,9 +852,9 @@ async fn end_to_end_flywheel_and_mcp() {
 }
 
 #[tokio::test]
-async fn pending_decay_clustering_recall_hints_and_retro_runner() {
+async fn pending_decay_clustering_recall_hints_and_distill_runner() {
     let tmp = std::env::temp_dir().join(format!(
-        "sophie_retro_e2e_{}_{}",
+        "sophie_distill_e2e_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -888,9 +888,9 @@ async fn pending_decay_clustering_recall_hints_and_retro_runner() {
         .unwrap()
         .as_millis() as i64;
     let day_ms = 86_400_000_i64;
-    let repo_id = "acme/retro-e2e".to_string();
+    let repo_id = "acme/distill-e2e".to_string();
 
-    // Seed events with mixed ages & authorities to test clustering, decay, recall hints, and retro gates.
+    // Seed events with mixed ages & authorities to test clustering, decay, recall hints, and distill gates.
     let mut events = vec![
         // Episode 1 (branch `feat/wal-sync`, overlapping path `src/wal.rs`): PR + fresh steer + revert commit
         RawEventInput {
@@ -902,7 +902,7 @@ async fn pending_decay_clustering_recall_hints_and_retro_runner() {
             title: "PR #99 review: always fsync WAL header on rotate".to_string(),
             body: "Fsync both WAL header and directory entry on segment rotation.".to_string(),
             branch: "feat/wal-sync".to_string(),
-            durable_ref: "https://github.com/acme/retro-e2e/pull/99".to_string(),
+            durable_ref: "https://github.com/acme/distill-e2e/pull/99".to_string(),
             paths: vec!["src/wal.rs".to_string()],
             occurred_at: now_ms - 60 * day_ms, // 60 days old, but A1 PR must NOT decay by default
             initial_status: None,
@@ -991,8 +991,8 @@ async fn pending_decay_clustering_recall_hints_and_retro_runner() {
             &HarvestBatchRequest {
                 repo: Some(RepoMeta {
                     id: repo_id.clone(),
-                    root_path: "/tmp/acme-retro-e2e".to_string(),
-                    remote_url: "https://github.com/acme/retro-e2e".to_string(),
+                    root_path: "/tmp/acme-distill-e2e".to_string(),
+                    remote_url: "https://github.com/acme/distill-e2e".to_string(),
                 }),
                 events,
                 watermarks: vec![],
@@ -1140,7 +1140,7 @@ async fn pending_decay_clustering_recall_hints_and_retro_runner() {
         .expect("backlog pending_hint should fire on first call");
     assert_eq!(backlog_hint.repo_pending, 11);
     assert!(backlog_hint.matching_pending_ids.is_empty());
-    assert!(backlog_hint.nudge.contains("/sophie-retro"));
+    assert!(backlog_hint.nudge.contains("/sophie-distill"));
 
     let backlog_recall_2: RecallResponse = client
         .post_json(
@@ -1182,60 +1182,60 @@ async fn pending_decay_clustering_recall_hints_and_retro_runner() {
         .expect("eval recall succeeds");
     assert!(eval_recall.pending_hint.is_none());
 
-    // 4. `sophie retro` runner gates, prompt generation, dry-run, and cooldown.
-    let skipped_threshold = run_retro(
+    // 4. `sophie distill` runner gates, prompt generation, dry-run, and cooldown.
+    let skipped_threshold = run_distill(
         &client,
-        RetroOptions {
+        DistillOptions {
             repo: Some(repo_id.clone()),
-            runner: RetroRunner::Print,
+            runner: DistillRunner::Print,
             if_pending: 50,
             if_pr_pending: 0,
             data_dir: tmp.clone(),
-            ..RetroOptions::default()
+            ..DistillOptions::default()
         },
     )
     .await
-    .expect("retro threshold check succeeds");
+    .expect("distill threshold check succeeds");
     assert!(!skipped_threshold.ran);
     assert!(skipped_threshold.skipped_reason.is_some());
     assert!(skipped_threshold.prompt.is_none());
 
     // PR threshold overrides total threshold (`pr_pending=1 >= 1`).
-    let print_retro = run_retro(
+    let print_distill = run_distill(
         &client,
-        RetroOptions {
+        DistillOptions {
             repo: Some(repo_id.clone()),
-            runner: RetroRunner::Print,
+            runner: DistillRunner::Print,
             if_pending: 50,
             if_pr_pending: 1,
             data_dir: tmp.clone(),
-            ..RetroOptions::default()
+            ..DistillOptions::default()
         },
     )
     .await
-    .expect("retro print succeeds");
-    assert_eq!(print_retro.runner, "print");
-    assert_eq!(print_retro.pending_before, 11);
-    assert_eq!(print_retro.pr_pending_before, 1);
-    let prompt = print_retro.prompt.expect("retro prompt generated");
-    assert!(prompt.contains("acme/retro-e2e"));
+    .expect("distill print succeeds");
+    assert_eq!(print_distill.runner, "print");
+    assert_eq!(print_distill.pending_before, 11);
+    assert_eq!(print_distill.pr_pending_before, 1);
+    let prompt = print_distill.prompt.expect("distill prompt generated");
+    assert!(prompt.contains("acme/distill-e2e"));
     assert!(prompt.contains("feat/wal-sync"));
 
     // Dry-run with Claude runner previews command & prompt without spawning.
-    let dry_claude = run_retro(
+    let dry_claude = run_distill(
         &client,
-        RetroOptions {
+        DistillOptions {
             repo: Some(repo_id.clone()),
-            runner: RetroRunner::Claude,
+            runner: DistillRunner::Claude,
             model: Some("haiku".to_string()),
             if_pending: 1,
             dry_run: true,
             data_dir: tmp.clone(),
-            ..RetroOptions::default()
+            ..DistillOptions::default()
         },
     )
     .await
-    .expect("retro dry-run succeeds");
+    .expect("distill dry-run succeeds");
     assert!(!dry_claude.ran);
     assert!(dry_claude.dry_run);
     assert_eq!(dry_claude.command.first().map(String::as_str), Some("claude"));
@@ -1245,18 +1245,18 @@ async fn pending_decay_clustering_recall_hints_and_retro_runner() {
     // Cooldown gate skips cleanly once a run is recorded.
     let now_secs = (now_ms / 1000) as u64;
     record_cooldown_run(&tmp, &repo_id, now_secs).unwrap();
-    let cooled = run_retro(
+    let cooled = run_distill(
         &client,
-        RetroOptions {
+        DistillOptions {
             repo: Some(repo_id.clone()),
-            runner: RetroRunner::Print,
+            runner: DistillRunner::Print,
             cooldown_hours: 24,
             data_dir: tmp.clone(),
-            ..RetroOptions::default()
+            ..DistillOptions::default()
         },
     )
     .await
-    .expect("retro cooldown check succeeds");
+    .expect("distill cooldown check succeeds");
     assert!(!cooled.ran);
     assert!(
         cooled

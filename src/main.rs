@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use sophie::client::SophieClient;
+use sophie::distill::{self, DistillOptions, DistillRunner};
 use sophie::doctor;
 use sophie::eval::{self, EvalOptions};
 use sophie::harvest::sessions::SessionPaths;
@@ -10,7 +11,6 @@ use sophie::harvest::{
     resolve_repo_meta,
 };
 use sophie::init::{self, HarnessState, InitOptions};
-use sophie::retro::{self, RetroOptions, RetroRunner};
 use sophie::server::{
     self, DEFAULT_HARVEST_INTERVAL_SECS, DEFAULT_LISTEN, ServerOptions, default_data_dir,
 };
@@ -137,7 +137,7 @@ enum Commands {
         /// Skip appending global agent instruction snippets (`CLAUDE.md` / `AGENTS.md` / `GEMINI.md`).
         #[arg(long)]
         no_instructions: bool,
-        /// Skip installing the `/sophie-retro` skill in detected harnesses.
+        /// Skip installing the `/sophie-distill` skill in detected harnesses.
         #[arg(long)]
         no_skills: bool,
         /// Preview all changes without modifying any files or services.
@@ -367,12 +367,12 @@ enum Commands {
         json: bool,
     },
 
-    /// Triage pending signals via an already-authenticated local coding-agent CLI (or emit a deterministic retro prompt).
-    Retro {
+    /// Distill pending signals via an already-authenticated local coding-agent CLI (or emit a deterministic prompt).
+    Distill {
         /// Repository path or canonical repo ID. Defaults to current directory unless `--all`.
         #[arg(long)]
         repo: Option<String>,
-        /// Triage pending signals across all tracked repositories.
+        /// Distill pending signals across all tracked repositories.
         #[arg(long)]
         all: bool,
         /// Run an incremental harvest before checking pending counts (convenient for cron/systemd timers).
@@ -380,7 +380,7 @@ enum Commands {
         harvest: bool,
         /// Runner to invoke: `auto` (default), `claude`, `codex`, `opencode`, `agy`, or `print` (emit prompt only).
         #[arg(long, default_value = "auto")]
-        runner: RetroRunner,
+        runner: DistillRunner,
         /// Optional model override passed through to the selected agent CLI.
         #[arg(long)]
         model: Option<String>,
@@ -390,7 +390,7 @@ enum Commands {
         /// Also trigger if Authority-1 PR pending events reach this count (`0` disables).
         #[arg(long, default_value_t = 0)]
         if_pr_pending: usize,
-        /// Minimum hours between successful retro runs for the same scope (`0` disables cooldown).
+        /// Minimum hours between successful distill runs for the same scope (`0` disables cooldown).
         #[arg(long, default_value_t = 0)]
         cooldown_hours: u64,
         /// Skip running lossless pending TTL decay before checking pending counts.
@@ -405,7 +405,7 @@ enum Commands {
         /// TTL in days for Authority-1 PR pending decay (`0` disables).
         #[arg(long, default_value_t = DEFAULT_PR_PENDING_TTL_DAYS)]
         pr_ttl_days: u64,
-        /// Maximum pending events to target in one retro pass (capped at 200).
+        /// Maximum pending events to target in one distillation pass (capped at 200).
         #[arg(long, default_value_t = 40)]
         max_events: usize,
         /// Evaluate gates and preview the runner command + prompt without invoking the agent.
@@ -1025,7 +1025,7 @@ async fn run(
             }
             Ok(())
         }
-        Commands::Retro {
+        Commands::Distill {
             repo,
             all,
             harvest,
@@ -1073,9 +1073,9 @@ async fn run(
                     }
                 }
             }
-            let report = retro::run_retro(
+            let report = distill::run_distill(
                 &client,
-                RetroOptions {
+                DistillOptions {
                     repo: repo_id,
                     runner,
                     model,
@@ -1096,7 +1096,7 @@ async fn run(
             if json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
             } else {
-                retro::print_retro_report(&report);
+                distill::print_distill_report(&report);
             }
             Ok(())
         }
@@ -1546,7 +1546,7 @@ fn print_init_report(report: &init::InitReport) {
         }
     }
     if !report.skills.is_empty() {
-        println!("\nRetro Skills (`/sophie-retro`):");
+        println!("\nDistill Skills (`/sophie-distill`):");
         for s in &report.skills {
             if s.state == HarnessState::NotInstalled {
                 continue;

@@ -122,7 +122,7 @@ pub fn harvest_git(
             durable_ref: sha.to_string(),
             paths,
             occurred_at: ts_sec * 1000,
-            initial_status: if is_retro_worthy_commit(signal_kind) {
+            initial_status: if is_distill_worthy_commit(signal_kind) {
                 None
             } else {
                 Some("archived".to_string())
@@ -172,11 +172,11 @@ pub fn classify_commit_signal(subject: &str) -> &'static str {
     }
 }
 
-/// Returns whether a harvested git commit should enter the `pending` retro queue.
+/// Returns whether a harvested git commit should enter the `pending` queue for distillation.
 /// High-signal failure/correction commits (`revert`, `fix`, `perf`, `refactor`) enter `pending`;
 /// routine commits (`feat`, `chore`, `docs`, `test`, `commit`) archive directly into L2 so they
-/// remain fully searchable via `sophie search` / `sophie sql` without bloating the retro queue.
-pub fn is_retro_worthy_commit(signal_kind: &str) -> bool {
+/// remain fully searchable via `sophie search` / `sophie sql` without bloating the pending queue.
+pub fn is_distill_worthy_commit(signal_kind: &str) -> bool {
     matches!(signal_kind, "revert" | "fix" | "perf" | "refactor")
 }
 
@@ -195,7 +195,7 @@ mod tests {
         ] {
             let kind = classify_commit_signal(subject);
             assert!(
-                is_retro_worthy_commit(kind),
+                is_distill_worthy_commit(kind),
                 "expected `{subject}` ({kind}) to enter pending"
             );
         }
@@ -209,7 +209,7 @@ mod tests {
         ] {
             let kind = classify_commit_signal(subject);
             assert!(
-                !is_retro_worthy_commit(kind),
+                !is_distill_worthy_commit(kind),
                 "expected `{subject}` ({kind}) to archive directly into L2"
             );
         }
