@@ -38,8 +38,8 @@ Run `sophie --help` or `sophie <command> --help` for built-in usage output.
 
 ## Conventions & Environment Variables
 
-- **Auto-starting local server:** Every client command (`harvest`, `recall`, `search`, `sql`, `pending`, `learn`, `codify`, `supersede`, `feedback`, `status`, and `mcp`) pings `<url>/health`. If `--url` points to `127.0.0.1` or `localhost` and `sophie serve` isn't running, `sophie` spawns it detached in the background automatically unless `--no-autostart` is passed. Remote `--url` targets are never auto-started.
-- **Repository resolution (`--repo`):** When omitted, most commands detect the git repository from the current working directory and derive its canonical slug (`owner/repo` from `origin`, or `local/<dirname>` if no remote exists). Passing a local path resolves its git slug; passing a slug like `j4crev/rodedb` directly queries that repo from anywhere.
+- **Auto-starting local server:** Every client command (`harvest`, `watch`, `recall`, `search`, `sql`, `pending`, `learn`, `codify`, `supersede`, `feedback`, `status`, and `mcp`) pings `<url>/health`. If `--url` points to `127.0.0.1` or `localhost` and `sophie serve` isn't running, `sophie` spawns it detached in the background automatically unless `--no-autostart` is passed. Remote `--url` targets are never auto-started (`sophie doctor` is strictly read-only and never auto-starts).
+- **Repository resolution (`--repo`):** When omitted, most commands detect the git repository from the current working directory and derive its canonical slug (`owner/repo` from `origin`, or `local/<dirname>` if no remote exists). Passing a local git path resolves its slug and auto-registers the repo for background harvesting; passing a slug like `owner/repo` directly queries that repo from anywhere.
 - **Path matching (`--path` / `-p`):** Repeatable. Supports exact repo-relative paths (`src/wal.rs`), directory prefixes (`src/wal`), and globs (`src/wal*.rs`, `consensus/src/**`, `.github/workflows/*.yml`).
 - **Authority tiers (`--authority`):** Lower numbers win on conflict: `0` = `manual`, `1` = `pr` (PR descriptions & human review comments), `2` = `git_commit`, `3` = `session` (local coding-agent session steers/messages).
 - **Machine-readable output (`--json`):** Available on all client commands for scripting and agent consumption.
@@ -52,6 +52,7 @@ Run `sophie --help` or `sophie <command> --help` for built-in usage output.
 | `SOPHIE_DATA_DIR` | `$XDG_DATA_HOME/sophie` or `~/.local/share/sophie` | Directory for the global `rodedb` database (`--data-dir`). |
 | `SOPHIE_HARVEST_INTERVAL_SECS` | `900` | Background auto-harvest sweep interval in seconds for `sophie serve` (`0` disables). |
 | `SOPHIE_WATCH_DIRS` | *(unset)* | Comma-separated repo or parent workspace directories to scan for git repos during background sweeps or `sophie harvest --all`. |
+| `SOPHIE_INSTALL_DIR` | current binary dir / `~/.local/bin` | Destination directory used by `install.sh` and `sophie upgrade`. |
 | `CLAUDE_PROJECTS_DIR` | `~/.claude/projects` | Override directory for Claude Code JSONL transcripts (auto-detected if present). |
 | `CODEX_SESSIONS_DIR` | `~/.codex/sessions` | Override directory for Codex CLI JSONL rollouts (auto-detected if present). |
 | `ANTIGRAVITY_BRAIN_DIR` | `~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/brain` | Override directory for Antigravity conversation brain transcripts (auto-detected if present). |
@@ -106,10 +107,13 @@ Manages the persistent user service (`systemd --user` on Linux at `~/.config/sys
 
 ```sh
 sophie service install            # install & start (never overwrites existing unit unless --force)
+sophie service install --dry-run  # preview unit path without modifying anything
 sophie service status             # check installed/enabled/active state
 sophie service restart            # restart background daemon
 sophie service uninstall          # stop, disable, and remove unit file
 ```
+
+`install` accepts `--listen <ADDR>` (default `127.0.0.1:47291`), `--force`, `--dry-run`, and `--json`; `uninstall` accepts `--dry-run` and `--json`; `restart` and `status` accept `--json`.
 
 ---
 
@@ -119,9 +123,12 @@ Manages persisted workspace or repository directories stored in `sophie`'s `watc
 
 ```sh
 sophie watch add ~/code           # persist ~/code and run an immediate harvest sweep
+sophie watch add ~/code --no-harvest
 sophie watch list                 # show persisted watched directories
 sophie watch remove ~/code        # stop watching ~/code
 ```
+
+All subcommands accept `--json`.
 
 ---
 
@@ -191,8 +198,8 @@ Runs a JSON-RPC 2.0 MCP server over `stdin`/`stdout` bridged to `sophie serve`'s
 **Why use it:** Connects `sophie` directly into MCP hosts (Claude Code, Codex, Antigravity, OpenCode, T3 Code, Cursor) regardless of whether the host speaks MCP `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`, or `2026-07-28`. Exposes all 9 `sophie_*` tools plus all 4 `bebox` Ephemeral CoW Branch tools.
 
 ```sh
-# Typically configured in your MCP host rather than run interactively:
-# command: "/home/dev/.local/bin/sophie", args: ["mcp"]
+# Typically configured in your MCP host (or automatically via `sophie init`):
+# command: "~/.local/bin/sophie", args: ["mcp"]
 sophie mcp
 ```
 
@@ -214,10 +221,10 @@ sophie harvest
 sophie harvest --all
 
 # Harvest a specific repo
-sophie harvest --repo /home/dev/code/rodedb
+sophie harvest --repo /path/to/repo
 
 # Backfill deeper history ignoring saved watermarks (e.g., first setup or after a parser upgrade)
-sophie harvest --repo /home/dev/code/rodedb --full --limit 200
+sophie harvest --repo /path/to/repo --full --limit 200
 
 # Offline mode: git + local agent sessions only, skip GitHub API calls
 sophie harvest --no-pr
@@ -301,7 +308,7 @@ sophie recall "unsafe" --scent-limit 0
 
 ## `sophie search`
 
-Full-text BM25 + metadata search directly across the **L2** lossless `raw_events` log (PR descriptions/reviews, all git commits, and *all* harvested T3 session messages—including `pending`, `processed`, and `archived` non-steer messages).
+Full-text BM25 + metadata search directly across the **L2** lossless `raw_events` log (PR descriptions/reviews, all git commits, and *all* harvested local agent session messages—including `pending`, `processed`, and `archived` non-steer messages).
 
 **Why use it:** When L0 `recall` doesn't have the full detail—or when an L1 scent pointer catches your eye—use `search` to retrieve verbatim historical context without waiting for anything to be distilled into a lesson.
 
@@ -353,6 +360,7 @@ sophie sql "SELECT id, title, recall_count, status FROM lessons ORDER BY recall_
 - `raw_events(id, repo_id, source_kind, authority, signal_kind, title, body, search_text, branch, durable_ref, paths, status, occurred_at, ingested_at)`
 - `lessons(id, scope, repo_id, kind, authority, title, body, search_text, paths, durable_ref, status, superseded_by, codified_kind, codified_path, codified_commit, helpful_count, harmful_count, created_at, updated_at, recall_count, last_recalled_at)`
 - `repos(id, root_path, remote_url, updated_at)`
+- `watched_dirs(path, created_at)`
 - `watermarks(key, cursor, updated_at)`
 
 | Arg / Flag | Type | Default | Description |
@@ -398,7 +406,7 @@ sophie learn --global --kind rule --authority 1 \
 | `--kind <KIND>` | enum | `rule` | Memory type: `rule`, `dead_end`, `decision`, or `pitfall`. |
 | `--authority <0..3>` | integer | `0` | Truth tier: `0` = manual, `1` = PR review/desc, `2` = git commit, `3` = session steer. On update of an existing lesson, higher authority (lower number) is preserved. |
 | `-p, --path <GLOB>` | string (repeatable) | `[]` | Repo-relative file path(s) or glob pattern(s) this lesson applies to. |
-| `--ref <REF>` | string | `""` | Optional durable PR URL or git commit SHA (never store ephemeral local T3 thread IDs). |
+| `--ref <REF>` | string | `""` | Optional durable PR URL or git commit SHA (never store ephemeral local session/thread IDs). |
 | `--consume <EVENT_ID>` | string (repeatable) | `[]` | Mark the specified pending `raw_events` IDs as `processed` atomically. |
 | `--supersedes <LESSON_ID>` | string (repeatable) | `[]` | Mark older conflicting lesson ID(s) as `superseded` pointing to this lesson. |
 | `--json` | bool | `false` | Print machine-readable JSON (`lesson`, `consumed_events`, `superseded_lessons`). |
@@ -496,7 +504,7 @@ sophie status --repo j4crev/rodedb
 
 ## MCP Tool Mapping (including CoW Branches)
 
-Every query and write command is exposed natively over `bebox`'s `/mcp` endpoint (and bridged via `sophie mcp`), plus 4 Ephemeral CoW Branch tools from `bebox v0.7.0`:
+Every query and write command is exposed natively over `bebox`'s `/mcp` endpoint (and bridged via `sophie mcp`), plus 4 Ephemeral CoW Branch tools from `bebox`:
 
 | MCP Tool | Equivalent CLI | Read-Only | Purpose |
 | :--- | :--- | :---: | :--- |

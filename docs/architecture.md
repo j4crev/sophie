@@ -16,10 +16,11 @@
                         │ (auto-starts local `serve` if down)        │ or HTTP `/mcp`
                         ▼                                            ▼
   ┌───────────────────────────────────────────────────────────────────────────┐
-  │  sophie serve  (bebox-runtime, `default-features = false, features=["sql"]`)
+  │  sophie serve  (bebox-runtime, SQL-only: features = ["sql"])              │
   │                                                                           │
   │  • Embedded Cartridge (`config/bebox.toml` + `config/schema.sql`)         │
   │  • Tier 2 Native Rust Handlers (`src/handlers.rs`, ~50 ns dispatch)       │
+  │  • Background Auto-Harvester (15m interval, zero DB writes when idle)     │
   │  • Native Streamable HTTP `/mcp` + `[branches.mcp]` CoW Branches          │
   │  • Single-owner global `rodedb` store (`~/.local/share/sophie/sql`)       │
   │    with wait-free MVCC reads, ACID SSI writes & CoW BM25 FULLTEXT indexes │
@@ -82,6 +83,7 @@ All harvesters are 100% deterministic, zero-LLM, and **watermarked** in the `wat
 Stored in a single global `rodedb` database (`~/.local/share/sophie/sql`) with online additive DDL evolution on startup:
 
 - **`repos`:** Tracked repositories (`id`, `root_path`, `remote_url`, `updated_at`).
+- **`watched_dirs`:** Persisted repository or parent workspace directories (`path`, `created_at`) managed via `sophie watch` and scanned automatically by background sweeps.
 - **`watermarks`:** Per-source incremental cursors (`git:<repo>`, `gh_pr:<repo>`, `claude:<repo>`, `codex:<repo>`, `antigravity:<repo>`, `opencode:<repo>`, `t3:<repo>`).
 - **`raw_events`:** Harvested L2 event log with composite index `(repo_id, status, authority, occurred_at DESC)` and `FULLTEXT` BM25 index on `search_text`.
 - **`lessons`:** L0 distilled rules and `dead_end`s with repo/scope indexes, `FULLTEXT` BM25 index on `search_text`, `superseded_by`, `codified_{kind,path,commit}`, `helpful_count`/`harmful_count`, and `recall_count`/`last_recalled_at`.
