@@ -253,7 +253,7 @@ enum Commands {
         /// Maximum items per source per run.
         #[arg(long, default_value_t = 50)]
         limit: usize,
-        /// Ignore saved watermarks and re-harvest recent history.
+        /// Ignore saved watermarks and re-harvest the last 14 days straight into L2 `archived`.
         #[arg(long)]
         full: bool,
         /// Print machine-readable JSON output.

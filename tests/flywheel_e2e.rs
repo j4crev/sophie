@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sophie::client::SophieClient;
 use sophie::distill::{DistillOptions, DistillRunner, record_cooldown_run, run_distill};
 use sophie::eval::{EvalOptions, run_eval};
+use sophie::harvest::{HarvestOptions, harvest_repo};
 use sophie::harvest::sessions::SessionPaths;
 use sophie::server::{ServerOptions, run_server, run_server_with_options};
 use sophie::types::{
@@ -1520,6 +1521,149 @@ async fn background_harvester_discovers_watch_dir_and_noop_is_idle_safe() {
         "recall with local path must auto-register repo: {:?}",
         tracked_after.rows
     );
+
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn initial_harvest_caps_to_14d_archived_and_subsequent_harvest_enters_pending() {
+    let tmp = std::env::temp_dir().join(format!(
+        "sophie_init_backfill_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let data_dir = tmp.join("data");
+    let repo_dir = tmp.join("sample-repo");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let old_date = format!("{} +0000", now_secs - 30 * 86_400);
+    let recent_date = format!("{} +0000", now_secs - 2 * 86_400);
+
+    let run_git = |args: &[&str], date: Option<&str>| {
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C").arg(&repo_dir).args(args);
+        if let Some(d) = date {
+            cmd.env("GIT_AUTHOR_DATE", d).env("GIT_COMMITTER_DATE", d);
+        }
+        let out = cmd.output().expect("git command");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&["init", "-b", "main"], None);
+    run_git(&["config", "user.email", "test@example.com"], None);
+    run_git(&["config", "user.name", "Test User"], None);
+
+    std::fs::write(repo_dir.join("old.rs"), "fn old() {}\n").unwrap();
+    run_git(&["add", "old.rs"], None);
+    run_git(&["commit", "-m", "fix: ancient bug from 30 days ago"], Some(&old_date));
+
+    std::fs::write(repo_dir.join("recent.rs"), "fn recent() {}\n").unwrap();
+    run_git(&["add", "recent.rs"], None);
+    run_git(
+        &["commit", "-m", "fix: recent bug from 2 days ago"],
+        Some(&recent_date),
+    );
+
+    let listen = free_local_addr();
+    let base_url = format!("http://{listen}");
+    let server_dir = data_dir.clone();
+    let server_listen = listen.clone();
+    let server_handle = tokio::spawn(async move {
+        let _ = run_server(server_dir, server_listen).await;
+    });
+
+    let client = SophieClient::new(base_url, data_dir, false);
+    let mut ready = false;
+    for _ in 0..50 {
+        if client.ping().await {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready, "sophie server failed to boot");
+
+    // 1. Initial harvest (no watermark): only grabs the last 14d and routes straight to `archived`.
+    let first = harvest_repo(
+        &client,
+        HarvestOptions {
+            repo_path: repo_dir.clone(),
+            include_git: true,
+            include_pr: false,
+            include_sessions: false,
+            limit: 50,
+            full: false,
+        },
+    )
+    .await
+    .expect("initial harvest succeeds");
+    assert_eq!(first.result.inserted, 1);
+
+    let st1: StatusResponse = client
+        .post_json("/v1/status", &StatusRequest { repo: None })
+        .await
+        .expect("status 1 succeeds");
+    assert_eq!(st1.raw_events_total, 1);
+    assert_eq!(st1.raw_events_pending, 0);
+
+    let l2: SearchResponse = client
+        .post_json(
+            "/v1/search",
+            &SearchRequest {
+                query: Some("recent bug".to_string()),
+                repo: None,
+                source_kind: None,
+                paths: vec![],
+                include_dismissed: false,
+                limit: 10,
+                record_metrics: false,
+            },
+        )
+        .await
+        .expect("L2 search succeeds");
+    assert_eq!(l2.events.len(), 1);
+    assert_eq!(l2.events[0].status, "archived");
+
+    // 2. Subsequent harvest (watermark exists): new `fix:` commit enters `pending` normally.
+    std::fs::write(repo_dir.join("new.rs"), "fn brand_new() {}\n").unwrap();
+    run_git(&["add", "new.rs"], None);
+    run_git(&["commit", "-m", "fix: brand new regression fix"], None);
+
+    let second = harvest_repo(
+        &client,
+        HarvestOptions {
+            repo_path: repo_dir.clone(),
+            include_git: true,
+            include_pr: false,
+            include_sessions: false,
+            limit: 50,
+            full: false,
+        },
+    )
+    .await
+    .expect("incremental harvest succeeds");
+    assert_eq!(second.result.inserted, 1);
+
+    let st2: StatusResponse = client
+        .post_json("/v1/status", &StatusRequest { repo: None })
+        .await
+        .expect("status 2 succeeds");
+    assert_eq!(st2.raw_events_total, 2);
+    assert_eq!(st2.raw_events_pending, 1);
 
     server_handle.abort();
     let _ = std::fs::remove_dir_all(&tmp);

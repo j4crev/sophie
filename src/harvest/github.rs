@@ -3,7 +3,9 @@ use std::process::Command;
 
 use serde::Deserialize;
 
-use crate::harvest::{SourceHarvest, truncate_chars};
+use crate::harvest::{
+    SourceHarvest, current_unix_ms, initial_harvest_cutoff_ms, truncate_chars,
+};
 use crate::types::{RawEventInput, RepoMeta, WatermarkSetRequest, authority, deterministic_id};
 
 #[derive(Debug, Deserialize)]
@@ -133,6 +135,8 @@ pub fn harvest_github_prs(
 
     let mut events = Vec::new();
     let mut newest_iso = watermark_iso.unwrap_or("").to_string();
+    let now_ms = current_unix_ms();
+    let initial_cutoff_ms = watermark_iso.is_none().then(|| initial_harvest_cutoff_ms(now_ms));
 
     for pr in prs {
         if let Some(wm) = watermark_iso
@@ -146,13 +150,22 @@ pub fn harvest_github_prs(
             newest_iso = pr.updated_at.clone();
         }
 
+        let pr_ts = parse_iso_ms(&pr.updated_at);
+        // On an initial (no-watermark) harvest, skip PRs older than 14 days BEFORE making
+        // per-PR `gh api .../comments` calls.
+        if let Some(cutoff) = initial_cutoff_ms
+            && pr_ts > 0
+            && pr_ts < cutoff
+        {
+            continue;
+        }
+
         let pr_author = pr.author.as_ref().map(|a| a.login.as_str()).unwrap_or("");
         if is_bot_login(pr_author) || pr.head_ref_name.starts_with("dependabot/") {
             continue;
         }
 
         let paths: Vec<String> = pr.files.iter().take(40).map(|f| f.path.clone()).collect();
-        let pr_ts = parse_iso_ms(&pr.updated_at);
 
         // 1. PR description (final "we did this" decision — Authority 1).
         let desc = pr.body.trim();
@@ -299,6 +312,12 @@ pub fn harvest_github_prs(
         }
     }
 
+    // On an initial (no-watermark) harvest where the repo has no PRs yet, still seed the
+    // watermark to now so future PRs are harvested incrementally into `pending`.
+    if watermark_iso.is_none() && newest_iso.is_empty() {
+        newest_iso = format_unix_iso_utc((now_ms / 1000).max(0));
+    }
+
     let watermark = if !newest_iso.is_empty() && watermark_iso != Some(newest_iso.as_str()) {
         Some(WatermarkSetRequest {
             key: format!("gh_pr:{}", repo.id),
@@ -313,6 +332,26 @@ pub fn harvest_github_prs(
         watermark,
         note: None,
     })
+}
+
+fn format_unix_iso_utc(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    // Howard Hinnant's civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 fn is_bot_login(login: &str) -> bool {
@@ -360,4 +399,17 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso_utc_roundtrip() {
+        assert_eq!(format_unix_iso_utc(0), "1970-01-01T00:00:00Z");
+        let ts_secs = 1_796_612_345_i64;
+        let iso = format_unix_iso_utc(ts_secs);
+        assert_eq!(parse_iso_ms(&iso), ts_secs * 1000);
+    }
 }

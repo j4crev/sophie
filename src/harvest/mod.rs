@@ -5,6 +5,7 @@ pub mod sessions;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
@@ -19,6 +20,32 @@ use crate::types::{
     SqlQueryResponse, WatchListResponse, WatermarkGetRequest, WatermarkResponse,
     WatermarkSetRequest,
 };
+
+/// Fixed lookback window (in days) when a harvest source has no saved watermark yet.
+/// Initial (no-watermark) harvests only pull events from the last 14 days and store them
+/// straight into `status = 'archived'` (L2) so day-1 setup never floods `pending`.
+pub const INITIAL_HARVEST_LOOKBACK_DAYS: u64 = 14;
+const MS_PER_DAY: i64 = 86_400_000;
+
+pub fn current_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn initial_harvest_cutoff_ms(now_ms: i64) -> i64 {
+    now_ms.saturating_sub((INITIAL_HARVEST_LOOKBACK_DAYS as i64).saturating_mul(MS_PER_DAY))
+}
+
+/// Applies the initial (no-watermark) backfill policy: drops events older than `cutoff_ms`
+/// and routes all remaining events straight to `status = 'archived'` (L2 lossless history).
+pub fn apply_initial_backfill_policy(events: &mut Vec<RawEventInput>, cutoff_ms: i64) {
+    events.retain(|ev| ev.occurred_at >= cutoff_ms);
+    for ev in events.iter_mut() {
+        ev.initial_status = Some("archived".to_string());
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct HarvestOptions {
@@ -186,10 +213,14 @@ pub async fn harvest_repo(
         let mut all_events = Vec::new();
         let mut all_watermarks = Vec::new();
         let mut notes = Vec::new();
+        let initial_cutoff_ms = initial_harvest_cutoff_ms(current_unix_ms());
 
         // 1. GitHub PRs & human reviews (Authority 1)
         if include_pr {
-            let res = harvest_github_prs(&repo_for_blocking, wm_pr.as_deref(), limit)?;
+            let mut res = harvest_github_prs(&repo_for_blocking, wm_pr.as_deref(), limit)?;
+            if wm_pr.is_none() {
+                apply_initial_backfill_policy(&mut res.events, initial_cutoff_ms);
+            }
             if let Some(n) = res.note {
                 notes.push(n);
             }
@@ -201,7 +232,10 @@ pub async fn harvest_repo(
 
         // 2. Git commits — ALL commit types (Authority 2)
         if include_git {
-            let res = harvest_git(&repo_for_blocking, wm_git.as_deref(), limit)?;
+            let mut res = harvest_git(&repo_for_blocking, wm_git.as_deref(), limit)?;
+            if wm_git.is_none() {
+                apply_initial_backfill_policy(&mut res.events, initial_cutoff_ms);
+            }
             if let Some(n) = res.note {
                 notes.push(n);
             }
@@ -211,15 +245,22 @@ pub async fn harvest_repo(
             }
         }
 
-        // 3. Local coding-agent session logs (Authority 3: Claude Code, Codex, Antigravity, OpenCode, T3 Code)
+        // 3. Local coding-agent session logs (Authority 3: Claude Code, Codex, Antigravity, OpenCode, Cursor, T3 Code)
         if include_sessions {
             let session_paths = SessionPaths::detect();
-            for res in harvest_all_sessions(
+            for mut res in harvest_all_sessions(
                 &repo_for_blocking,
                 &session_paths,
                 &session_watermarks,
                 limit,
             )? {
+                let had_wm = res
+                    .watermark
+                    .as_ref()
+                    .is_some_and(|w| session_watermarks.contains_key(&w.key));
+                if !had_wm {
+                    apply_initial_backfill_policy(&mut res.events, initial_cutoff_ms);
+                }
                 if let Some(n) = res.note {
                     notes.push(n);
                 }
@@ -451,5 +492,37 @@ mod tests {
         assert_eq!(actual, expected);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn initial_backfill_policy_keeps_last_14d_archived_and_drops_older() {
+        let now_ms = 1_800_000_000_000_i64;
+        let cutoff = initial_harvest_cutoff_ms(now_ms);
+        let mk = |id: &str, age_days: i64, status: Option<&str>| RawEventInput {
+            id: id.to_string(),
+            repo_id: "owner/repo".to_string(),
+            source_kind: "pr_review".to_string(),
+            authority: 1,
+            signal_kind: "correction".to_string(),
+            title: id.to_string(),
+            body: id.to_string(),
+            branch: "feat/x".to_string(),
+            durable_ref: String::new(),
+            paths: vec![],
+            occurred_at: now_ms - age_days * MS_PER_DAY,
+            initial_status: status.map(ToString::to_string),
+        };
+        let mut events = vec![
+            mk("old_pr", 20, None),
+            mk("recent_pr", 3, None),
+            mk("recent_steer", 10, Some("pending")),
+            mk("old_steer", 15, Some("pending")),
+        ];
+        apply_initial_backfill_policy(&mut events, cutoff);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].id, "recent_pr");
+        assert_eq!(events[0].initial_status.as_deref(), Some("archived"));
+        assert_eq!(events[1].id, "recent_steer");
+        assert_eq!(events[1].initial_status.as_deref(), Some("archived"));
     }
 }

@@ -1,7 +1,9 @@
 use std::path::Path;
 use std::process::Command;
 
-use crate::harvest::{SourceHarvest, truncate_chars};
+use crate::harvest::{
+    SourceHarvest, current_unix_ms, initial_harvest_cutoff_ms, truncate_chars,
+};
 use crate::types::{RawEventInput, RepoMeta, WatermarkSetRequest, authority, deterministic_id};
 
 /// Harvests ALL git commits (feat, fix, chore, refactor, revert, etc.) since `watermark_sha`.
@@ -51,18 +53,25 @@ pub fn harvest_git(
     };
 
     // Custom record separator so multi-line commit bodies parse cleanly.
+    // On an initial (no-watermark) harvest, cap git log to the last 14 days so we never
+    // walk or ingest ancient repository history.
     let fmt = "%x1e%H%x1f%ct%x1f%s%x1f%b%x1f";
+    let mut git_args = vec![
+        "log".to_string(),
+        range,
+        format!("-n{}", limit.clamp(1, 500)),
+        "--no-merges".to_string(),
+        "--name-only".to_string(),
+        format!("--format={fmt}"),
+    ];
+    if watermark_sha.is_none() {
+        let cutoff_secs = initial_harvest_cutoff_ms(current_unix_ms()) / 1000;
+        git_args.push(format!("--since={cutoff_secs}"));
+    }
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args([
-            "log",
-            &range,
-            &format!("-n{}", limit.clamp(1, 500)),
-            "--no-merges",
-            "--name-only",
-            &format!("--format={fmt}"),
-        ])
+        .args(&git_args)
         .output()
         .map_err(|e| format!("failed running git log: {e}"))?;
 

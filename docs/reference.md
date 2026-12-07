@@ -204,9 +204,9 @@ sophie serve --listen 127.0.0.1:48000 --data-dir /srv/sophie --harvest-interval 
 
 ## `sophie harvest`
 
-Deterministically sweeps new signals from GitHub PRs/reviews (via `gh`), all git commits, and local coding-agent session logs (auto-detecting Claude Code, Codex, Antigravity, OpenCode, and T3 Code when installed) into `raw_events`. Incremental via saved watermarks—zero LLM calls and zero API keys.
+Deterministically sweeps new signals from GitHub PRs/reviews (via `gh`), all git commits, and local coding-agent session logs (auto-detecting Claude Code, Codex, Antigravity, OpenCode, Cursor, and T3 Code when installed) into `raw_events`. Incremental via saved watermarks—zero LLM calls and zero API keys. When a source has no saved watermark yet (initial harvest or `--full`), `sophie` grabs only the **last 14 days** and sends them straight to `status = 'archived'` (L2) so day-1 harvesting never floods `pending`; subsequent incremental harvests route new high-signal events to `pending` normally.
 
-**Why use it:** Run manually anytime to pull fresh commits/PRs/sessions immediately, backfill deeper history with `--full`, or sweep every discovered repository with `--all`. (When `sophie serve` is running with its default `--harvest-interval`, incremental harvesting also happens automatically in the background.)
+**Why use it:** Run manually anytime to pull fresh commits/PRs/sessions immediately, re-scan the last 14 days into L2 with `--full`, or sweep every discovered repository with `--all`. (When `sophie serve` is running with its default `--harvest-interval`, incremental harvesting also happens automatically in the background.)
 
 ```sh
 # Incremental harvest of the current repo (all sources)
@@ -218,8 +218,8 @@ sophie harvest --all
 # Harvest a specific repo
 sophie harvest --repo /path/to/repo
 
-# Backfill deeper history ignoring saved watermarks (e.g., first setup or after a parser upgrade)
-sophie harvest --repo /path/to/repo --full --limit 200
+# Re-scan the last 14 days into L2 archived (e.g., after a parser upgrade)
+sophie harvest --repo /path/to/repo --full
 
 # Offline mode: git + local agent sessions only, skip GitHub API calls
 sophie harvest --no-pr
@@ -234,7 +234,7 @@ sophie harvest --no-pr
 | `--no-pr` | bool | `false` | Skip GitHub PR description & review harvesting (`gh`). Useful offline or for local-only repos. |
 | `--no-sessions` | bool | `false` | Skip local coding-agent session log harvesting (Claude Code, Codex, Antigravity, OpenCode, T3 Code). Useful in CI. |
 | `--limit <N>` | integer | `50` | Maximum items fetched per source in a single run. |
-| `--full` | bool | `false` | Ignore saved watermarks and re-scan the latest `--limit` items per source (existing event statuses like `processed`/`dismissed` are preserved). |
+| `--full` | bool | `false` | Ignore saved watermarks and re-scan the last 14 days into L2 `archived` (existing event statuses like `processed`/`dismissed` are preserved). |
 | `--json` | bool | `false` | Print structured JSON summary (`repo`, `result`, `notes`). |
 
 ---

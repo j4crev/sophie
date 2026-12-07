@@ -64,7 +64,7 @@ Every raw event and distilled lesson carries an explicit numeric `authority` tie
 
 ## Deterministic Harvesters (`src/harvest/`)
 
-All harvesters are 100% deterministic, zero-LLM, and **watermarked** in the `watermarks` table so repeat runs only fetch deltas:
+All harvesters are 100% deterministic, zero-LLM, and **watermarked** in the `watermarks` table so repeat runs only fetch deltas. When a source has **no saved watermark yet** (first harvest of a repo or `--full`), `sophie` strictly caps the lookback to the **last 14 days** and routes all backfilled events straight to `status = 'archived'` (searchable in L2 without flooding `pending`); subsequent incremental runs route new high-signal events to `pending` normally:
 
 1. **GitHub PRs & reviews (`github.rs`):** Queries `gh pr list` and `gh api repos/{owner}/{repo}/pulls/{num}/comments` for PR descriptions, top-level reviews, issue comments, and file-scoped inline review comments. Filters out bot PRs/comments (`dependabot`, `renovate`, `github-actions`, `*[bot]`) and trivial one-word approvals (`LGTM`, `+1`).
 2. **All Git commits (`git.rs`):** Walks `watermark..HEAD` (`--no-merges --name-only`) capturing commit subjects, bodies, touched paths, and signal classification (`revert`, `fix`, `chore`, `refactor`, `perf`, `test`, `docs`, `feat`, `commit`). High-signal commits (`revert`, `fix`, `perf`, `refactor`) enter `status = 'pending'`; routine commits (`feat`, `chore`, `docs`, `test`, `commit`) archive directly into L2 (`status = 'archived'`) so they stay searchable without bloating the pending queue.
