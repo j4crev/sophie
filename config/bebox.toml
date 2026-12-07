@@ -13,7 +13,8 @@ schema = "schema.sql"
 [mcp]
 path = "/mcp"
 name = "sophie"
-instructions = "3-tier institutional engineering memory (L0 hot cache -> L1 high-scent index -> L2 lossless event log) and self-improving flywheel. Call sophie_recall before editing unfamiliar files for L0 rules/dead-ends plus L1 raw-event scent pointers; drill down into L2 history with sophie_search or read-only sophie_sql (BM25 + SQL over raw_events & lessons). Save zero-hop invariants and dead-ends with sophie_learn (PR decisions trump earlier session brainstorms) and harden recurring pitfalls with sophie_codify. Use branch_create + batched branch_call + branch_diff + branch_rm to dry-run speculative retro passes without mutating main."
+version = "__SOPHIE_VERSION__"
+instructions = "__SOPHIE_MCP_INSTRUCTIONS__"
 auth = "none"
 
 [branches]

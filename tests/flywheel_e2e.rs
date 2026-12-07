@@ -364,8 +364,65 @@ async fn end_to_end_flywheel_and_mcp() {
     assert_eq!(st.lessons_codified, 1);
     assert_eq!(st.lessons_superseded, 1);
 
-    // 7. Native `bebox` Streamable HTTP `/mcp` (MCP 2026-07-28) tools/list & tools/call!
+    // 7. Native `bebox` Streamable HTTP `/mcp` (both 2025-xx and 2026-07-28)
     let http_client = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+
+    // 7a. Standard Streamable HTTP (2025-06-18) stateless initialize + notifications/initialized.
+    let init_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("{base_url}/mcp"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .body(Full::new(Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": { "name": "sophie-test", "version": "0.1.0" }
+                }
+            }))
+            .unwrap(),
+        )))
+        .unwrap();
+    let init_resp = http_client.request(init_req).await.expect("mcp initialize");
+    assert_eq!(init_resp.status(), 200);
+    let init_bytes = init_resp.into_body().collect().await.unwrap().to_bytes();
+    let init_json: Value = serde_json::from_slice(&init_bytes).expect("valid initialize json");
+    assert_eq!(init_json["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(init_json["result"]["serverInfo"]["name"], "sophie");
+    assert_eq!(
+        init_json["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(
+        init_json["result"]["instructions"],
+        sophie::server::MCP_INSTRUCTIONS
+    );
+
+    let initialized_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("{base_url}/mcp"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-06-18")
+        .body(Full::new(Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .unwrap(),
+        )))
+        .unwrap();
+    let initialized_resp = http_client
+        .request(initialized_req)
+        .await
+        .expect("mcp notifications/initialized");
+    assert_eq!(initialized_resp.status(), 202);
+
+    // 7b. MCP 2026-07-28 tools/list & tools/call!
     let mcp_req = Request::builder()
         .method(Method::POST)
         .uri(format!("{base_url}/mcp"))

@@ -20,6 +20,9 @@ const SCHEMA_SQL: &str = include_str!("../config/schema.sql");
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:47291";
 pub const DEFAULT_HARVEST_INTERVAL_SECS: u64 = 900;
 
+/// MCP `instructions` advertised by `sophie serve`'s native `/mcp` endpoint.
+pub const MCP_INSTRUCTIONS: &str = "3-tier institutional engineering memory (L0 hot cache -> L1 high-scent index -> L2 lossless event log) and self-improving flywheel backed by bebox + rodedb. Call sophie_recall before editing unfamiliar or sensitive files for L0 rules/dead-ends plus L1 raw-event scent pointers; drill down into L2 history with sophie_search or read-only sophie_sql (BM25 + SQL over raw_events & lessons). Record zero-hop invariants, PR decisions, and dead-ends with sophie_learn (PR decisions trump earlier session brainstorms), harden recurring pitfalls into tests/CI/scripts with sophie_codify, and rate recalled lessons with sophie_feedback. Use branch_create + batched branch_call + branch_diff + branch_rm to dry-run speculative retro passes without mutating main.";
+
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
     /// Background harvest sweep interval in seconds (`0` disables background harvesting).
@@ -97,7 +100,8 @@ pub fn build_cartridge(data_dir: &Path, listen: &str) -> Result<Cartridge, Strin
     let config_toml = BEBOX_TOML_TEMPLATE
         .replace("__SOPHIE_LISTEN__", listen)
         .replace("__SOPHIE_SQL_DIR__", &sql_dir_str)
-        .replace("__SOPHIE_VERSION__", env!("CARGO_PKG_VERSION"));
+        .replace("__SOPHIE_VERSION__", env!("CARGO_PKG_VERSION"))
+        .replace("__SOPHIE_MCP_INSTRUCTIONS__", MCP_INSTRUCTIONS);
 
     let mut modules = BTreeMap::new();
     modules.insert("schema.sql".to_string(), SCHEMA_SQL.as_bytes().to_vec());

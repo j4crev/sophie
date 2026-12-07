@@ -36,7 +36,7 @@ Every PR review, git commit, and human steer in your coding-agent sessions becom
           │       (unlimited)  history queried via `search` / `sql`│
           └────────────────────────────────────────────────────────┘
                       ▲                             ▲
-                      │ CLI (`sophie ...`)          │ MCP (`sophie mcp` / `/mcp`)
+                      │ CLI (`sophie ...`)          │ MCP (Streamable HTTP `/mcp`)
                       ▼                             ▼
         Your coding agents (Claude Code, Codex, Antigravity, OpenCode, T3 Code...)
             • recall before editing   • learn zero-hop rules & dead-ends
@@ -115,13 +115,13 @@ sophie eval --all
 
 ## Connecting to MCP clients
 
-`sophie` exposes all tools natively over Streamable HTTP at `http://127.0.0.1:47291/mcp` (MCP `2026-07-28`) **and** includes a built-in `sophie mcp` stdio bridge for any standard MCP client (Claude Code, Codex, Antigravity, OpenCode, T3 Code, Cursor):
+`sophie` exposes all tools natively over Streamable HTTP at `http://127.0.0.1:47291/mcp` (MCP `2025-03-26`, `2025-06-18`, `2025-11-25`, and `2026-07-28`) for any standard MCP client (Claude Code, Codex, Antigravity, OpenCode, T3 Code, Cursor):
 
 - **Memory & Flywheel tools:** `sophie_recall`, `sophie_search`, `sophie_sql`, `sophie_pending`, `sophie_learn`, `sophie_codify`, `sophie_supersede`, `sophie_feedback`, `sophie_status`, `sophie_metrics`
 - **Ephemeral CoW Branch tools:** `branch_create`, `branch_call` (single or batched), `branch_diff`, `branch_rm`
 
 **Recommended local setup:**
-1. Run `sophie init` (optionally with `--watch <path>`). It installs and starts `sophie serve` as a persistent user service (`systemd --user` / `launchd`), registers `sophie mcp` in every newly-detected harness (Claude Code, Codex, Antigravity, OpenCode, Cursor, T3 Code) without touching already-configured ones, and appends a concise agent usage snippet.
+1. Run `sophie init` (optionally with `--watch <path>`). It installs and starts `sophie serve` as a persistent user service (`systemd --user` / `launchd`), registers `http://127.0.0.1:47291/mcp` in every newly-detected harness (Claude Code, Codex, Antigravity, OpenCode, Cursor, T3 Code) without touching already-configured ones, and appends a concise agent usage snippet.
 2. Add or remove watched folders live with `sophie watch add <dir>` / `sophie watch list` / `sophie watch remove <dir>`—no editing service files required. Any git repo touched by `sophie recall`/`learn`/`harvest` is also tracked automatically.
 3. Run `sophie doctor` anytime to check server health, MCP registrations, detected session stores, and flywheel metrics; run `sophie upgrade` to update and restart the service automatically.
 

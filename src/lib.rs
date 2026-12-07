@@ -4,7 +4,6 @@ pub mod eval;
 pub mod handlers;
 pub mod harvest;
 pub mod init;
-pub mod mcp_stdio;
 pub mod server;
 pub mod service;
 pub mod types;

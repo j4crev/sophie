@@ -18,7 +18,6 @@ Run `sophie --help` or `sophie <command> --help` for built-in usage output.
   - [`sophie upgrade`](#sophie-upgrade)
 - **Server & MCP**
   - [`sophie serve`](#sophie-serve)
-  - [`sophie mcp`](#sophie-mcp)
 - **Harvesting & Triage**
   - [`sophie harvest`](#sophie-harvest)
   - [`sophie pending`](#sophie-pending)
@@ -93,10 +92,10 @@ sophie init --no-service --no-instructions
 
 | Flag | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--listen <ADDR>` | string | `127.0.0.1:47291` | Listen address written into a newly created user service unit. |
+| `--listen <ADDR>` | string | `127.0.0.1:47291` | Listen address written into a newly created user service unit and used to build the `/mcp` URL registered in detected harnesses. |
 | `--watch <PATH>` | path | *(none)* | Repeatable repo or parent workspace directory to persist in `watched_dirs` and harvest immediately. |
 | `--no-service` | bool | `false` | Skip installing/starting the persistent user service. |
-| `--no-mcp` | bool | `false` | Skip registering `sophie mcp` in detected harness configs. |
+| `--no-mcp` | bool | `false` | Skip registering `sophie`'s `/mcp` endpoint in detected harness configs. |
 | `--no-instructions` | bool | `false` | Skip appending global agent instruction snippets (`CLAUDE.md` / `AGENTS.md` / `GEMINI.md`). |
 | `--dry-run` | bool | `false` | Preview all actions without modifying any files or services. |
 | `--json` | bool | `false` | Print machine-readable JSON report. |
@@ -190,22 +189,6 @@ sophie serve --listen 127.0.0.1:48000 --data-dir /srv/sophie --harvest-interval 
 | `--listen <ADDR>` | string | `127.0.0.1:47291` | TCP `host:port` to bind for HTTP (`/v1/*`, `/health`) and native `/mcp`. |
 | `--harvest-interval <SECS>` | integer | `900` (`SOPHIE_HARVEST_INTERVAL_SECS`) | Background harvest sweep interval in seconds. Set to `0` to disable automatic background harvesting. |
 | `--watch <PATH>` | path | *(none)* (`SOPHIE_WATCH_DIRS`) | Repeatable repo path or parent workspace directory to scan (1 level deep) for git repos. |
-
----
-
-## `sophie mcp`
-
-Runs a JSON-RPC 2.0 MCP server over `stdin`/`stdout` bridged to `sophie serve`'s native `bebox` `/mcp` endpoint.
-
-**Why use it:** Connects `sophie` directly into MCP hosts (Claude Code, Codex, Antigravity, OpenCode, T3 Code, Cursor) regardless of whether the host speaks MCP `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`, or `2026-07-28`. Exposes all 10 `sophie_*` tools plus all 4 `bebox` Ephemeral CoW Branch tools.
-
-```sh
-# Typically configured in your MCP host (or automatically via `sophie init`):
-# command: "~/.local/bin/sophie", args: ["mcp"]
-sophie mcp
-```
-
-Takes no subcommand-specific flags (honors global `--url`, `--data-dir`, and `--no-autostart`).
 
 ---
 
@@ -559,7 +542,7 @@ sophie eval --repo j4crev/rodedb --scale 5000
 
 ## MCP Tool Mapping (including CoW Branches)
 
-Every query and write command is exposed natively over `bebox`'s `/mcp` endpoint (and bridged via `sophie mcp`), plus 4 Ephemeral CoW Branch tools from `bebox`:
+Every query and write command is exposed natively over `bebox`'s Streamable HTTP `/mcp` endpoint (supporting MCP `2025-03-26`, `2025-06-18`, `2025-11-25`, and `2026-07-28`), along with 4 Ephemeral CoW Branch tools from `bebox`:
 
 | MCP Tool | Equivalent CLI | Read-Only | Purpose |
 | :--- | :--- | :---: | :--- |

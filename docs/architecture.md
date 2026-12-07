@@ -12,8 +12,8 @@
 ```text
   sophie harvest / recall / search / sql / learn     MCP clients (Claude, Codex, Antigravity, OpenCode, T3)
                         │                                            │
-                        │ HTTP JSON (/v1/*)                          │ stdio (`sophie mcp`)
-                        │ (auto-starts local `serve` if down)        │ or HTTP `/mcp`
+                        │ HTTP JSON (/v1/*)                          │ Streamable HTTP (`/mcp`)
+                        │ (auto-starts local `serve` if down)        │ (MCP 2025-xx & 2026-07-28)
                         ▼                                            ▼
   ┌───────────────────────────────────────────────────────────────────────────┐
   │  sophie serve  (bebox-runtime, SQL-only: features = ["sql"])              │
@@ -110,6 +110,5 @@ Stored in a single global `rodedb` database (`~/.local/share/sophie/sql`) with o
 
 ## MCP Transport & Ephemeral CoW Branches
 
-- **Native `/mcp` (`bebox`):** Serves Streamable HTTP MCP (`2026-07-28`) with JSON Schema validation on every tool.
-- **Stdio bridge (`sophie mcp`, `src/mcp_stdio.rs`):** Accepts standard MCP clients (`2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`, `2026-07-28`) over stdin/stdout and forwards `tools/list` and `tools/call` to `sophie serve`'s `/mcp` endpoint.
+- **Native `/mcp` (`bebox`):** Serves stateless Streamable HTTP MCP (`2025-03-26`, `2025-06-18`, `2025-11-25`, and `2026-07-28`) directly with JSON Schema validation on every tool. `sophie init` registers this endpoint directly in detected harnesses.
 - **Ephemeral CoW Branches (`[branches.mcp]`):** Enabled with `allow_cartridge = false`, `default_outbound = "block"`, and `max_batch_calls = 64`. Agents can call `branch_create`, run a multi-step speculative retro (`sophie_learn` + `sophie_codify` + `sophie_recall`) in one batched `branch_call`, inspect `branch_diff`, and clean up with `branch_rm`—leaving main's `rodedb` store completely untouched.

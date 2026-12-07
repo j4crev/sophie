@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use crate::client::SophieClient;
 use crate::harvest::sessions::home_dir;
 use crate::harvest::{HarvestOptions, discover_git_repos, harvest_repo};
+use crate::server::loopback_url_for_listen;
 use crate::service::{self, ServiceActionReport};
 use crate::types::{WatchMutateRequest, WatchMutateResponse};
 
@@ -60,6 +61,7 @@ pub struct InitOptions {
 #[derive(Debug, Clone, Serialize)]
 pub struct InitReport {
     pub binary: String,
+    pub mcp_url: String,
     pub dry_run: bool,
     pub service: Option<ServiceActionReport>,
     pub harnesses: Vec<HarnessReport>,
@@ -96,6 +98,7 @@ pub async fn run_init(
     };
     let bin = service::resolve_sophie_binary();
     let bin_str = bin.display().to_string();
+    let mcp_url = format!("{}/mcp", loopback_url_for_listen(&opts.listen));
 
     let service_report = if opts.install_service {
         Some(service::install_service(
@@ -109,7 +112,7 @@ pub async fn run_init(
     };
 
     let harnesses = if opts.configure_mcp {
-        configure_harnesses_impl(&home, &bin_str, opts.dry_run, true)
+        configure_harnesses_impl(&home, &mcp_url, opts.dry_run, true)
     } else {
         Vec::new()
     };
@@ -174,6 +177,7 @@ pub async fn run_init(
 
     Ok(InitReport {
         binary: bin_str,
+        mcp_url,
         dry_run: opts.dry_run,
         service: service_report,
         harnesses,
@@ -183,16 +187,21 @@ pub async fn run_init(
     })
 }
 
-/// Configures `sophie mcp` in every installed harness under `home` that does not already have it.
+/// Registers `sophie`'s native Streamable HTTP `/mcp` endpoint in every installed harness
+/// under `home` that does not already have `sophie` configured.
 /// Existing `sophie` entries are strictly left untouched. (Does not probe host `PATH`; use
 /// `run_init` / `inspect_harnesses` for live host detection.)
-pub fn configure_harnesses_in_home(home: &Path, bin: &str, dry_run: bool) -> Vec<HarnessReport> {
-    configure_harnesses_impl(home, bin, dry_run, false)
+pub fn configure_harnesses_in_home(
+    home: &Path,
+    mcp_url: &str,
+    dry_run: bool,
+) -> Vec<HarnessReport> {
+    configure_harnesses_impl(home, mcp_url, dry_run, false)
 }
 
 fn configure_harnesses_impl(
     home: &Path,
-    bin: &str,
+    mcp_url: &str,
     dry_run: bool,
     probe_host_path: bool,
 ) -> Vec<HarnessReport> {
@@ -228,8 +237,7 @@ fn configure_harnesses_impl(
             agy_config,
             "mcpServers",
             json!({
-                "command": bin,
-                "args": ["mcp"]
+                "url": mcp_url
             }),
             dry_run,
         )
@@ -242,21 +250,20 @@ fn configure_harnesses_impl(
             home.join(".claude.json"),
             "mcpServers",
             json!({
-                "type": "stdio",
-                "command": bin,
-                "args": ["mcp"]
+                "type": "http",
+                "url": mcp_url
             }),
             dry_run,
         ),
-        configure_codex_toml(home, codex_installed, bin, dry_run),
+        configure_codex_toml(home, codex_installed, mcp_url, dry_run),
         configure_json_harness(
             "OpenCode",
             opencode_installed,
             home.join(".config/opencode/opencode.json"),
             "mcp",
             json!({
-                "type": "local",
-                "command": [bin, "mcp"],
+                "type": "remote",
+                "url": mcp_url,
                 "enabled": true
             }),
             dry_run,
@@ -268,8 +275,7 @@ fn configure_harnesses_impl(
             home.join(".cursor/mcp.json"),
             "mcpServers",
             json!({
-                "command": bin,
-                "args": ["mcp"]
+                "url": mcp_url
             }),
             dry_run,
         ),
@@ -281,10 +287,9 @@ fn configure_harnesses_impl(
             json!({
                 "enabled": true,
                 "transport": {
-                    "type": "stdio",
-                    "command": bin,
-                    "args": ["mcp"],
-                    "env": []
+                    "type": "http",
+                    "url": mcp_url,
+                    "headers": []
                 }
             }),
             dry_run,
@@ -456,7 +461,7 @@ fn configure_json_harness(
 fn configure_codex_toml(
     home: &Path,
     installed: bool,
-    bin: &str,
+    mcp_url: &str,
     dry_run: bool,
 ) -> HarnessReport {
     let codex_dir = home.join(".codex");
@@ -515,7 +520,7 @@ fn configure_codex_toml(
         };
     }
 
-    let escaped_bin = bin.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped_url = mcp_url.replace('\\', "\\\\").replace('"', "\\\"");
     let sep = if existing.is_empty() || existing.ends_with("\n\n") {
         ""
     } else if existing.ends_with('\n') {
@@ -523,9 +528,7 @@ fn configure_codex_toml(
     } else {
         "\n\n"
     };
-    let updated = format!(
-        "{existing}{sep}[mcp_servers.sophie]\ncommand = \"{escaped_bin}\"\nargs = [\"mcp\"]\n"
-    );
+    let updated = format!("{existing}{sep}[mcp_servers.sophie]\nurl = \"{escaped_url}\"\n");
 
     if let Err(e) = write_atomic(&config_path, updated.as_bytes()) {
         return HarnessReport {
@@ -696,7 +699,7 @@ mod tests {
         std::fs::create_dir_all(home.join(".claude")).unwrap();
         let custom_claude = json!({
             "mcpServers": {
-                "sophie": { "command": "/custom/path/sophie", "args": ["mcp", "--url", "http://custom:9999"] },
+                "sophie": { "type": "http", "url": "http://custom:9999/mcp" },
                 "other": { "command": "other-mcp" }
             }
         });
@@ -711,7 +714,7 @@ mod tests {
         std::fs::write(home.join(".codex/config.toml"), "model = \"o3\"\n").unwrap();
 
         // First init run: Claude should be untouched; Codex should be configured; OpenCode not installed.
-        let r1 = configure_harnesses_in_home(&home, "/usr/local/bin/sophie", false);
+        let r1 = configure_harnesses_in_home(&home, "http://127.0.0.1:47291/mcp", false);
         let claude1 = r1.iter().find(|r| r.name == "Claude Code").unwrap();
         let codex1 = r1.iter().find(|r| r.name == "Codex").unwrap();
         let oc1 = r1.iter().find(|r| r.name == "OpenCode").unwrap();
@@ -724,34 +727,67 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).unwrap())
                 .unwrap();
         assert_eq!(
-            claude_after["mcpServers"]["sophie"]["command"],
-            "/custom/path/sophie"
+            claude_after["mcpServers"]["sophie"]["url"],
+            "http://custom:9999/mcp"
         );
         assert_eq!(claude_after["mcpServers"]["other"]["command"], "other-mcp");
 
-        // Now user installs OpenCode later and runs `sophie init` again!
+        // Now user installs OpenCode, Cursor, and T3 Code later and runs `sophie init` with a different port!
         std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
-        let r2 = configure_harnesses_in_home(&home, "/new/bin/sophie", false);
+        std::fs::create_dir_all(home.join(".cursor")).unwrap();
+        std::fs::create_dir_all(home.join(".t3/userdata")).unwrap();
+        let r2 = configure_harnesses_in_home(&home, "http://127.0.0.1:48000/mcp", false);
         let claude2 = r2.iter().find(|r| r.name == "Claude Code").unwrap();
         let codex2 = r2.iter().find(|r| r.name == "Codex").unwrap();
         let oc2 = r2.iter().find(|r| r.name == "OpenCode").unwrap();
+        let cursor2 = r2.iter().find(|r| r.name == "Cursor").unwrap();
+        let t3_2 = r2.iter().find(|r| r.name == "T3 Code").unwrap();
         assert_eq!(claude2.state, HarnessState::AlreadyConfigured);
         assert_eq!(codex2.state, HarnessState::AlreadyConfigured);
         assert_eq!(oc2.state, HarnessState::Configured);
+        assert_eq!(cursor2.state, HarnessState::Configured);
+        assert_eq!(t3_2.state, HarnessState::Configured);
 
-        // Verify Codex kept its original binary path and user settings untouched!
+        // Verify Codex kept its original URL and user settings untouched!
         let codex_toml = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap();
         assert!(codex_toml.contains("model = \"o3\""));
-        assert!(codex_toml.contains("command = \"/usr/local/bin/sophie\""));
-        assert!(!codex_toml.contains("/new/bin/sophie"));
+        assert!(codex_toml.contains("url = \"http://127.0.0.1:47291/mcp\""));
+        assert!(!codex_toml.contains("48000"));
 
-        // Verify OpenCode received its proper format.
+        // Verify OpenCode received its Streamable HTTP ("remote") format.
         let oc_json: Value = serde_json::from_str(
             &std::fs::read_to_string(home.join(".config/opencode/opencode.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(oc_json["mcp"]["sophie"]["type"], "local");
+        assert_eq!(oc_json["mcp"]["sophie"]["type"], "remote");
+        assert_eq!(oc_json["mcp"]["sophie"]["url"], "http://127.0.0.1:48000/mcp");
         assert_eq!(oc_json["mcp"]["sophie"]["enabled"], true);
+
+        // Verify Cursor received its Streamable HTTP format.
+        let cursor_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(".cursor/mcp.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            cursor_json["mcpServers"]["sophie"]["url"],
+            "http://127.0.0.1:48000/mcp"
+        );
+
+        // Verify T3 Code received its HTTP transport format.
+        let t3_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(".t3/userdata/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(t3_json["mcpServers"]["sophie"]["enabled"], true);
+        assert_eq!(t3_json["mcpServers"]["sophie"]["transport"]["type"], "http");
+        assert_eq!(
+            t3_json["mcpServers"]["sophie"]["transport"]["url"],
+            "http://127.0.0.1:48000/mcp"
+        );
+        assert_eq!(
+            t3_json["mcpServers"]["sophie"]["transport"]["headers"],
+            json!([])
+        );
 
         // Instructions are also strictly additive and idempotent.
         let i1 = configure_instructions_in_home(&home, false);
@@ -769,16 +805,37 @@ mod tests {
         // and write to `~/.gemini/config/mcp_config.json` + `~/.gemini/config/GEMINI.md`.
         std::fs::create_dir_all(home.join(".local/bin")).unwrap();
         std::fs::write(home.join(".local/bin/agy"), "#!/bin/sh\n").unwrap();
-        let r3 = configure_harnesses_in_home(&home, "/usr/local/bin/sophie", false);
+        let r3 = configure_harnesses_in_home(&home, "http://127.0.0.1:47291/mcp", false);
         let agy3 = r3.iter().find(|r| r.name == "Antigravity").unwrap();
         assert_eq!(agy3.state, HarnessState::Configured);
-        assert!(home.join(".gemini/config/mcp_config.json").is_file());
+        let agy_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(".gemini/config/mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            agy_json["mcpServers"]["sophie"]["url"],
+            "http://127.0.0.1:47291/mcp"
+        );
         let i3 = configure_instructions_in_home(&home, false);
         assert_eq!(
             i3.iter().find(|i| i.harness == "Antigravity").unwrap().state,
             HarnessState::Configured
         );
         assert!(home.join(".gemini/config/GEMINI.md").is_file());
+
+        // Fresh Claude Code install gets `type: "http"` + `url`.
+        std::fs::remove_file(home.join(".claude.json")).unwrap();
+        let r4 = configure_harnesses_in_home(&home, "http://127.0.0.1:47291/mcp", false);
+        let claude4 = r4.iter().find(|r| r.name == "Claude Code").unwrap();
+        assert_eq!(claude4.state, HarnessState::Configured);
+        let claude_fresh: Value =
+            serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).unwrap())
+                .unwrap();
+        assert_eq!(claude_fresh["mcpServers"]["sophie"]["type"], "http");
+        assert_eq!(
+            claude_fresh["mcpServers"]["sophie"]["url"],
+            "http://127.0.0.1:47291/mcp"
+        );
 
         let _ = std::fs::remove_dir_all(&home);
     }

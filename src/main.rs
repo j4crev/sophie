@@ -117,7 +117,7 @@ enum WatchAction {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// One-command, idempotent setup: install background service and register `sophie mcp` in newly detected harnesses without touching already-configured ones.
+    /// One-command, idempotent setup: install background service and register `sophie`'s Streamable HTTP `/mcp` endpoint in newly detected harnesses without touching already-configured ones.
     Init {
         /// Listen address for the installed background service.
         #[arg(long, default_value = DEFAULT_LISTEN)]
@@ -128,7 +128,7 @@ enum Commands {
         /// Skip installing/starting the persistent user service.
         #[arg(long)]
         no_service: bool,
-        /// Skip registering `sophie mcp` in detected coding-agent harnesses.
+        /// Skip registering `sophie`'s `/mcp` endpoint in detected coding-agent harnesses.
         #[arg(long)]
         no_mcp: bool,
         /// Skip appending global agent instruction snippets (`CLAUDE.md` / `AGENTS.md` / `GEMINI.md`).
@@ -202,9 +202,6 @@ enum Commands {
         #[arg(long = "watch", env = "SOPHIE_WATCH_DIRS", value_delimiter = ',')]
         watch_dirs: Vec<PathBuf>,
     },
-
-    /// Run a standard stdio MCP server bridged to `sophie serve`'s native `bebox` `/mcp` endpoint.
-    Mcp,
 
     /// Deterministically harvest git commits, GitHub PRs/reviews, and local coding-agent sessions.
     Harvest {
@@ -716,7 +713,6 @@ async fn run(
             )
             .await
         }
-        Commands::Mcp => sophie::mcp_stdio::run_stdio_bridge(url, data_dir, autostart).await,
         Commands::Harvest {
             repo,
             all,
@@ -1273,9 +1269,10 @@ async fn resolve_and_register_cli_repo(
 
 fn print_init_report(report: &init::InitReport) {
     println!(
-        "sophie init{} (binary: {})",
+        "sophie init{} (binary: {}, mcp: {})",
         if report.dry_run { " [dry-run]" } else { "" },
-        report.binary
+        report.binary,
+        report.mcp_url
     );
     if let Some(svc) = &report.service {
         println!("\nService:");
