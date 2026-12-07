@@ -71,6 +71,7 @@ sophie init
 
 ```sh
 # Auto-discover & harvest all tracked repos, local agent workspaces, and watched folders
+# Only grabs the last 14 days worth of data, after an initial install
 sophie harvest --all
 ```
 

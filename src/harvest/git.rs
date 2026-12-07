@@ -47,14 +47,14 @@ pub fn harvest_git(
         .unwrap_or_default();
 
     // If the watermark commit is an ancestor of HEAD, only walk `watermark..HEAD`.
-    let range = match watermark_sha {
-        Some(wm) if is_ancestor(root, wm, "HEAD") => format!("{wm}..HEAD"),
-        _ => "HEAD".to_string(),
+    // Otherwise (initial harvest, rebase, force-push, or branch switch), walk `HEAD`
+    // bounded to the last 14 days so git can never pull ancient history.
+    let (range, apply_lookback_cap) = match watermark_sha {
+        Some(wm) if is_ancestor(root, wm, "HEAD") => (format!("{wm}..HEAD"), false),
+        _ => ("HEAD".to_string(), true),
     };
 
     // Custom record separator so multi-line commit bodies parse cleanly.
-    // On an initial (no-watermark) harvest, cap git log to the last 14 days so we never
-    // walk or ingest ancient repository history.
     let fmt = "%x1e%H%x1f%ct%x1f%s%x1f%b%x1f";
     let mut git_args = vec![
         "log".to_string(),
@@ -64,7 +64,7 @@ pub fn harvest_git(
         "--name-only".to_string(),
         format!("--format={fmt}"),
     ];
-    if watermark_sha.is_none() {
+    if apply_lookback_cap {
         let cutoff_secs = initial_harvest_cutoff_ms(current_unix_ms()) / 1000;
         git_args.push(format!("--since={cutoff_secs}"));
     }
@@ -222,5 +222,60 @@ mod tests {
                 "expected `{subject}` ({kind}) to archive directly into L2"
             );
         }
+    }
+
+    #[test]
+    fn non_ancestor_watermark_still_applies_14d_lookback_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "sophie_git_rebased_{}_{}",
+            std::process::id(),
+            current_unix_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now_secs = current_unix_ms() / 1000;
+        let old_date = format!("{} +0000", now_secs - 30 * 86_400);
+        let recent_date = format!("{} +0000", now_secs - 2 * 86_400);
+
+        let run_git = |args: &[&str], date: Option<&str>| {
+            let mut cmd = Command::new("git");
+            cmd.arg("-C").arg(&dir).args(args);
+            if let Some(d) = date {
+                cmd.env("GIT_AUTHOR_DATE", d).env("GIT_COMMITTER_DATE", d);
+            }
+            let out = cmd.output().expect("git command");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&["init", "-b", "main"], None);
+        run_git(&["config", "user.email", "test@example.com"], None);
+        run_git(&["config", "user.name", "Test User"], None);
+
+        std::fs::write(dir.join("old.rs"), "fn old() {}\n").unwrap();
+        run_git(&["add", "old.rs"], None);
+        run_git(&["commit", "-m", "fix: ancient commit"], Some(&old_date));
+
+        std::fs::write(dir.join("recent.rs"), "fn recent() {}\n").unwrap();
+        run_git(&["add", "recent.rs"], None);
+        run_git(&["commit", "-m", "fix: recent commit"], Some(&recent_date));
+
+        let repo = RepoMeta {
+            id: "local/rebased".to_string(),
+            root_path: dir.display().to_string(),
+            remote_url: String::new(),
+        };
+
+        // Pass a non-existent/rebased watermark SHA so `is_ancestor` is false.
+        let res = harvest_git(&repo, Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"), 50)
+            .expect("harvest_git succeeds");
+        assert_eq!(res.events.len(), 1);
+        assert!(res.events[0].title.contains("recent commit"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
