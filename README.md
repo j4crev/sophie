@@ -67,26 +67,11 @@ sophie init
 
 `sophie init` is strictly additive and safe to re-run anytime—if you install a new coding agent later, running `sophie init` again registers the new harness while leaving already-configured harnesses untouched. Repositories are auto-discovered from your coding agents (and any repo you query with `sophie`), or you can add a workspace folder explicitly with `sophie watch add <dir>`. Run `sophie doctor` anytime to verify your setup, or `sophie upgrade` to update to the latest release and restart the service.
 
-### 2. Harvest a repository
-
-Running any CLI command automatically starts `sophie serve` in the background on `127.0.0.1:47291` if it isn't already running (data lives in `~/.local/share/sophie` by default):
+### 2. Harvest existing repositories
 
 ```sh
-# Pull PRs/reviews, all git commits, and local agent sessions incrementally
-sophie harvest --repo /path/to/repo
-
-# Or auto-discover & harvest all tracked repos, local agent workspaces, and watched folders
+# Auto-discover & harvest all tracked repos, local agent workspaces, and watched folders
 sophie harvest --all
-
-# Recall L0 lessons + L1 raw-event scent (all arguments are optional)
-sophie recall "wal recovery"
-sophie recall --path src/wal.rs   # optional: boost lessons & scent tied to specific file(s)
-
-# Search the L2 lossless event log via BM25
-sophie search "raft compaction" --all
-
-# Query rodedb directly with strictly read-only SQL (supports BM25 / MATCH)
-sophie sql "SELECT id, source_kind, title FROM raw_events WHERE search_text MATCH 'compaction' LIMIT 10"
 ```
 
 ### 3. Let agents triage pending signals (skill & scheduled retros)
@@ -102,56 +87,24 @@ sophie retro --all --dry-run
 
 # Run once right now using your auto-detected local agent CLI
 sophie retro --all
-
-# Print the retro prompt only (handy for T3 Code scheduled tasks or custom runners)
-sophie retro --all --runner print
 ```
 
 **Quick scheduled-task setup (nightly, runs only if ≥10 pending or ≥2 PR reviews, max once/24h):**
 
+- **T3 Code:** create a daily scheduled task that runs `/sophie-retro` (or calls `sophie_pending` and distills any pending clusters).
 - **Cron (`crontab -e`):**
   ```cron
-  0 3 * * * ~/.local/bin/sophie retro --all --harvest --if-pending 10 --if-pr-pending 2 --cooldown-hours 24
+  0 3 * * * $HOME/.local/bin/sophie retro --all --harvest --if-pending 10 --if-pr-pending 2 --cooldown-hours 24
   ```
 - **Linux (`systemd --user` timer):** create `~/.config/systemd/user/sophie-retro.service` (`ExecStart=%h/.local/bin/sophie retro --all --harvest --if-pending 10 --if-pr-pending 2 --cooldown-hours 24`) and `~/.config/systemd/user/sophie-retro.timer` (`OnCalendar=daily`, `Persistent=true`), then `systemctl --user enable --now sophie-retro.timer`.
 - **macOS (`launchd`):** add a `StartCalendarInterval` agent in `~/Library/LaunchAgents/` running the same `sophie retro --all --harvest ...` command.
-- **T3 Code:** create a daily scheduled task that runs `/sophie-retro` (or calls `sophie_pending` and distills any pending clusters).
-
-### 4. Record lessons manually and track codification
-
-```sh
-# Inspect uncodified pending signals (grouped into episode clusters with conflict hints)
-sophie pending --repo /path/to/repo
-
-# Save a self-contained zero-hop rule or dead-end
-sophie learn \
-  --repo owner/repo \
-  --kind rule \
-  --authority 1 \
-  --path "src/wal*.rs" \
-  --title "Always test WAL recovery with SimDir" \
-  --body "Use SimDir crash-recovery tests for every WAL format change."
-
-# Mark the lesson hardened once backed by a test, script, CI check, or skill
-sophie codify les_... --kind test --path tests/wal_recovery.rs
-
-# Check flywheel metrics, live telemetry/ROI, and retrieval quality
-sophie status --all
-sophie metrics --all
-sophie eval --all
-```
 
 ## Connecting to MCP clients
 
-`sophie` exposes all tools natively over Streamable HTTP at `http://127.0.0.1:47291/mcp` (MCP `2025-03-26`, `2025-06-18`, `2025-11-25`, and `2026-07-28`) for any standard MCP client (Claude Code, Codex, Antigravity, OpenCode, T3 Code, Cursor):
+`sophie` exposes all tools natively over Streamable HTTP at `http://127.0.0.1:47291/mcp` (MCP `2025-03-26`, `2025-06-18`, `2025-11-25`, and `2026-07-28`) for any standard MCP client (Claude Code, Codex, Antigravity, OpenCode, T3 Code, Cursor)—registered automatically by `sophie init`:
 
 - **Memory & Flywheel tools:** `sophie_recall`, `sophie_search`, `sophie_sql`, `sophie_pending`, `sophie_learn`, `sophie_codify`, `sophie_supersede`, `sophie_feedback`, `sophie_status`, `sophie_metrics`
 - **Ephemeral CoW Branch tools:** `branch_create`, `branch_call` (single or batched), `branch_diff`, `branch_rm`
-
-**Recommended local setup:**
-1. Run `sophie init` (optionally with `--watch <path>`). It installs and starts `sophie serve` as a persistent user service (`systemd --user` / `launchd`), registers `http://127.0.0.1:47291/mcp` in every newly-detected harness (Claude Code, Codex, Antigravity, OpenCode, Cursor, T3 Code) without touching already-configured ones, installs the `/sophie-retro` skill, and appends a concise agent usage snippet.
-2. Add or remove watched folders live with `sophie watch add <dir>` / `sophie watch list` / `sophie watch remove <dir>`—no editing service files required. Any git repo touched by `sophie recall`/`learn`/`harvest` is also tracked automatically.
-3. Run `sophie doctor` anytime to check server health, MCP registrations, detected session stores, and flywheel metrics; run `sophie upgrade` to update and restart the service automatically.
 
 ## Documentation
 
