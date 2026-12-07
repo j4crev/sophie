@@ -83,16 +83,16 @@ Accepted before or after any subcommand.
 
 ## `sophie init`
 
-One-command, idempotent local setup. Safe to run multiple times: if you install a new coding agent later, re-running `sophie init` registers only the newly detected harness, installs the `/sophie-distill` skill where missing, and leaves every already-configured harness, service unit, skill, and instruction file untouched.
+One-command, idempotent local setup. Safe to run multiple times: if you install a new coding agent later, re-running `sophie init` registers only the newly detected harness, installs missing skills (`/sophie-distill`, `/sophie-codify`), refreshes stale fenced `<!-- sophie:start -->...<!-- sophie:end -->` instruction blocks in place (including T3 Code provider directories) while preserving custom user content outside the fence, and leaves every already-configured MCP registration, service unit, and custom skill untouched.
 
 ```sh
 # Preview what init will configure without modifying anything
 sophie init --dry-run
 
-# Install user service, register MCP, install /sophie-distill skill, and watch ~/code
+# Install user service, register MCP, install /sophie-distill & /sophie-codify skills, and watch ~/code
 sophie init --watch ~/code
 
-# Register MCP only (skip user service, global instructions, and /sophie-distill skill)
+# Register MCP only (skip user service, global instructions, and skills)
 sophie init --no-service --no-instructions --no-skills
 ```
 
@@ -102,8 +102,8 @@ sophie init --no-service --no-instructions --no-skills
 | `--watch <PATH>` | path | *(none)* | Repeatable repo or parent workspace directory to persist in `watched_dirs` and harvest immediately. |
 | `--no-service` | bool | `false` | Skip installing/starting the persistent user service. |
 | `--no-mcp` | bool | `false` | Skip registering `sophie`'s `/mcp` endpoint in detected harness configs. |
-| `--no-instructions` | bool | `false` | Skip appending global agent instruction snippets (`CLAUDE.md` / `AGENTS.md` / `GEMINI.md`). |
-| `--no-skills` | bool | `false` | Skip installing the `/sophie-distill` skill (`SKILL.md`) into detected harnesses (`~/.claude/skills/`, `~/.codex/skills/`, `~/.config/opencode/skills/`, `~/.gemini/config/skills/`, `~/.cursor/skills/`). |
+| `--no-instructions` | bool | `false` | Skip adding or refreshing fenced global agent instruction snippets (`CLAUDE.md` / `AGENTS.md` / `GEMINI.md`, including T3 Code provider dirs). |
+| `--no-skills` | bool | `false` | Skip installing `/sophie-distill` and `/sophie-codify` skills (`SKILL.md`) into detected harnesses (`~/.claude/skills/`, `~/.codex/skills/`, `~/.config/opencode/skills/`, `~/.gemini/config/skills/`, `~/.cursor/skills/`). |
 | `--dry-run` | bool | `false` | Preview all actions without modifying any files or services. |
 | `--json` | bool | `false` | Print machine-readable JSON report. |
 
@@ -142,7 +142,7 @@ All subcommands accept `--json`.
 
 ## `sophie doctor`
 
-Read-only diagnostic check covering server reachability and version, user service state, MCP registration status across all 6 supported harnesses, `/sophie-distill` skill installation, auto-detected local session stores and watermark counts, `gh` CLI auth status, watched directories, store disk size, and flywheel stats.
+Read-only diagnostic check covering server reachability and version, user service state, MCP registration status across all 6 supported harnesses, global & T3 Code provider agent instructions (detecting missing or stale fenced blocks), `/sophie-distill` & `/sophie-codify` skill installation, auto-detected local session stores and watermark counts, `gh` CLI auth status, watched directories, store disk size, and flywheel stats.
 
 ```sh
 sophie doctor

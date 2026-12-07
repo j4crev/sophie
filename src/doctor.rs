@@ -5,7 +5,10 @@ use serde::Serialize;
 
 use crate::client::SophieClient;
 use crate::harvest::sessions::{SessionPaths, home_dir};
-use crate::init::{HarnessReport, HarnessState, SkillReport, inspect_harnesses, inspect_skills};
+use crate::init::{
+    HarnessReport, HarnessState, InstructionReport, SkillReport, inspect_harnesses,
+    inspect_instructions, inspect_skills,
+};
 use crate::service::{self, ServiceStatus};
 use crate::types::{
     SqlQueryRequest, SqlQueryResponse, StatusRequest, StatusResponse, WatchListResponse,
@@ -39,6 +42,7 @@ pub struct DoctorReport {
     pub gh_installed: bool,
     pub gh_authenticated: bool,
     pub harnesses: Vec<HarnessReport>,
+    pub instructions: Vec<InstructionReport>,
     pub skills: Vec<SkillReport>,
     pub session_sources: Vec<SessionSourceDiagnostic>,
     pub watched_dirs: Vec<WatchedDirDiagnostic>,
@@ -69,6 +73,9 @@ pub async fn run_doctor(base_url: &str, data_dir: &Path) -> DoctorReport {
 
     let harnesses = home_dir()
         .map(|h| inspect_harnesses(&h))
+        .unwrap_or_default();
+    let instructions = home_dir()
+        .map(|h| inspect_instructions(&h))
         .unwrap_or_default();
     let skills = home_dir()
         .map(|h| inspect_skills(&h))
@@ -216,14 +223,25 @@ pub async fn run_doctor(base_url: &str, data_dir: &Path) -> DoctorReport {
             unconfigured.join(", ")
         ));
     }
-    let missing_skills: Vec<&str> = skills
+    let outdated_instructions: Vec<&str> = instructions
+        .iter()
+        .filter(|i| i.state == HarnessState::InstalledUnconfigured)
+        .map(|i| i.harness.as_str())
+        .collect();
+    if !outdated_instructions.is_empty() {
+        suggestions.push(format!(
+            "Installed harness(es) with missing or outdated sophie instructions ({}): run `sophie init` to update them.",
+            outdated_instructions.join(", ")
+        ));
+    }
+    let missing_skills: Vec<String> = skills
         .iter()
         .filter(|s| s.state == HarnessState::InstalledUnconfigured)
-        .map(|s| s.harness.as_str())
+        .map(|s| format!("{} (/{})", s.harness, s.skill))
         .collect();
     if !missing_skills.is_empty() {
         suggestions.push(format!(
-            "Installed harness(es) missing the `/sophie-distill` skill ({}): run `sophie init` to install it.",
+            "Installed harness(es) missing sophie skill(s) ({}): run `sophie init` to install them.",
             missing_skills.join(", ")
         ));
     }
@@ -259,6 +277,7 @@ pub async fn run_doctor(base_url: &str, data_dir: &Path) -> DoctorReport {
         gh_installed,
         gh_authenticated,
         harnesses,
+        instructions,
         skills,
         session_sources,
         watched_dirs,
@@ -322,18 +341,37 @@ pub fn print_doctor(report: &DoctorReport) {
         println!("  [{icon}] {:12} {}", h.name, h.detail);
     }
 
-    if !report.skills.is_empty() {
-        println!("\nDistill Skills (`/sophie-distill`):");
-        for s in &report.skills {
-            if s.state == HarnessState::NotInstalled {
-                continue;
-            }
+    let visible_instructions: Vec<&InstructionReport> = report
+        .instructions
+        .iter()
+        .filter(|i| i.state != HarnessState::NotInstalled)
+        .collect();
+    if !visible_instructions.is_empty() {
+        println!("\nAgent Instructions:");
+        for i in visible_instructions {
+            let icon = match i.state {
+                HarnessState::AlreadyConfigured | HarnessState::Configured => "ok",
+                HarnessState::InstalledUnconfigured | HarnessState::WouldConfigure => "!!",
+                HarnessState::NotInstalled => "--",
+            };
+            println!("  [{icon}] {:15} {}", i.harness, i.detail);
+        }
+    }
+
+    let visible_skills: Vec<&SkillReport> = report
+        .skills
+        .iter()
+        .filter(|s| s.state != HarnessState::NotInstalled)
+        .collect();
+    if !visible_skills.is_empty() {
+        println!("\nAgent Skills (`/sophie-distill`, `/sophie-codify`):");
+        for s in visible_skills {
             let icon = match s.state {
                 HarnessState::AlreadyConfigured | HarnessState::Configured => "ok",
                 HarnessState::InstalledUnconfigured | HarnessState::WouldConfigure => "!!",
                 HarnessState::NotInstalled => "--",
             };
-            println!("  [{icon}] {:12} {}", s.harness, s.detail);
+            println!("  [{icon}] {:12} {:16} {}", s.harness, format!("/{}", s.skill), s.detail);
         }
     }
 

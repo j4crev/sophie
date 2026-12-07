@@ -65,13 +65,13 @@ install -m 755 target/dist/sophie ~/.local/bin/sophie
 sophie init
 ```
 
-`sophie init` is strictly additive and safe to re-run anytime—if you install a new coding agent later, running `sophie init` again registers the new harness while leaving already-configured harnesses untouched. Repositories are auto-discovered from your coding agents (and any repo you query with `sophie`), or you can add a workspace folder explicitly with `sophie watch add <dir>`. Run `sophie doctor` anytime to verify your setup, or `sophie upgrade` to update to the latest release and restart the service.
+`sophie init` is idempotent and safe to re-run anytime—if you install a new coding agent later, running `sophie init` again registers the new harness, installs missing skills (`/sophie-distill`, `/sophie-codify`), and refreshes any stale `<!-- sophie:start -->...<!-- sophie:end -->` instruction blocks in place (including T3 Code provider directories) while leaving your custom rules and already-configured MCP entries untouched. Repositories are auto-discovered from your coding agents (and any repo you query with `sophie`), or you can add a workspace folder explicitly with `sophie watch add <dir>`. Run `sophie doctor` anytime to verify your setup, or `sophie upgrade` to update to the latest release and restart the service.
 
 ### 2. Harvest existing repositories
 
 ```sh
 # Auto-discover & harvest all tracked repos, local agent workspaces, and watched folders
-# Only grabs the last 14 days worth of data, after an initial install
+# Only grabs the last 14 days worth of data or 50 commits (whichever is reached first) after an initial install
 sophie harvest --all
 ```
 
@@ -79,7 +79,7 @@ sophie harvest --all
 
 Harvested PR reviews, high-signal commits, and session steers enter `pending` automatically (stale A3 steers and A2 commits losslessly auto-archive into L2 after 14/30 days so the queue never bloats). You never have to triage them by hand:
 
-- **In-session with `/sophie-distill`:** `sophie init` installs the `/sophie-distill` skill in your detected coding agents (Claude Code, Codex, OpenCode, Antigravity, Cursor). Whenever `sophie_recall` spots matching pending signals or a growing backlog, your agent will quietly mention it at the end of a turn—just say `"yes"` or run `/sophie-distill` to distill durable L0 rules and dismiss noise.
+- **In-session with `/sophie-distill` & `/sophie-codify`:** `sophie init` installs both skills in your detected coding agents (Claude Code, Codex, OpenCode, Antigravity, Cursor, plus T3 Code via symlinked skills). Whenever `sophie_recall` spots matching pending signals or a growing backlog, your agent will quietly mention it at the end of a turn—say `"yes"` or run `/sophie-distill` to distill durable L0 rules and dismiss noise, and run `/sophie-codify` whenever you want an agent to harden top active lessons into regression tests, scripts, or CI checks.
 - **On-demand or scheduled with `sophie distill` (uses your existing agent subscription—no separate API keys):** `sophie distill` checks cheap Rust gates first (cooldown, lossless TTL decay, pending count) and only spawns your already-authenticated local agent CLI (`claude`, `codex`, `opencode`, or `agy`) when there's enough signal to distill. `sophie serve` never triggers distillation on its own—agent usage only happens when you run `/sophie-distill`, `sophie distill`, or a schedule you configure (use `--model` to pick a lighter tier, or `--runner print` to emit the prompt without spawning a CLI):
 
 ```sh

@@ -137,7 +137,7 @@ enum Commands {
         /// Skip appending global agent instruction snippets (`CLAUDE.md` / `AGENTS.md` / `GEMINI.md`).
         #[arg(long)]
         no_instructions: bool,
-        /// Skip installing the `/sophie-distill` skill in detected harnesses.
+        /// Skip installing sophie skills (`/sophie-distill`, `/sophie-codify`) in detected harnesses.
         #[arg(long)]
         no_skills: bool,
         /// Preview all changes without modifying any files or services.
@@ -1542,11 +1542,11 @@ fn print_init_report(report: &init::InitReport) {
                 HarnessState::WouldConfigure => "->",
                 _ => "!!",
             };
-            println!("  [{icon}] {:12} {} ({})", i.harness, i.detail, i.file_path);
+            println!("  [{icon}] {:15} {} ({})", i.harness, i.detail, i.file_path);
         }
     }
     if !report.skills.is_empty() {
-        println!("\nDistill Skills (`/sophie-distill`):");
+        println!("\nAgent Skills (`/sophie-distill`, `/sophie-codify`):");
         for s in &report.skills {
             if s.state == HarnessState::NotInstalled {
                 continue;
@@ -1557,7 +1557,13 @@ fn print_init_report(report: &init::InitReport) {
                 HarnessState::WouldConfigure => "->",
                 _ => "!!",
             };
-            println!("  [{icon}] {:12} {} ({})", s.harness, s.detail, s.file_path);
+            println!(
+                "  [{icon}] {:12} {:16} {} ({})",
+                s.harness,
+                format!("/{}", s.skill),
+                s.detail,
+                s.file_path
+            );
         }
     }
     if !report.watched_added.is_empty() {
