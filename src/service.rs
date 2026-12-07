@@ -1,9 +1,13 @@
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
 use crate::harvest::sessions::home_dir;
+use crate::server::loopback_url_for_listen;
 
 pub const SYSTEMD_UNIT_NAME: &str = "sophie.service";
 pub const LAUNCHD_LABEL: &str = "dev.sophie.server";
@@ -74,12 +78,14 @@ pub fn render_systemd_unit(bin_path: &Path, listen: &str, data_dir: &Path) -> St
         "[Unit]\n\
          Description=Sophie Engineering Flywheel Server (bebox + rodedb + /mcp)\n\
          After=network.target\n\
+         StartLimitIntervalSec=0\n\
          \n\
          [Service]\n\
          Type=simple\n\
          ExecStart={} serve --listen {} --data-dir {}\n\
-         Restart=on-failure\n\
-         RestartSec=2\n\
+         Restart=always\n\
+         RestartSec=3\n\
+         TimeoutStopSec=10\n\
          Environment=RUST_LOG=info\n\
          \n\
          [Install]\n\
@@ -112,6 +118,8 @@ pub fn render_launchd_plist(bin_path: &Path, listen: &str, data_dir: &Path) -> S
            <true/>\n\
            <key>KeepAlive</key>\n\
            <true/>\n\
+           <key>ThrottleInterval</key>\n\
+           <integer>3</integer>\n\
            <key>StandardOutPath</key>\n\
            <string>{}</string>\n\
            <key>StandardErrorPath</key>\n\
@@ -237,12 +245,17 @@ fn enable_and_start(manager: &str, unit_path: &Path) -> Result<(), String> {
     if manager == "systemd-user" {
         run_cmd("systemctl", &["--user", "daemon-reload"])?;
         run_cmd("systemctl", &["--user", "enable", SYSTEMD_UNIT_NAME])?;
+        let _ = Command::new("systemctl")
+            .args(["--user", "reset-failed", SYSTEMD_UNIT_NAME])
+            .status();
         run_cmd("systemctl", &["--user", "restart", SYSTEMD_UNIT_NAME])?;
+        wait_for_unit_health(unit_path, Duration::from_secs(5));
         Ok(())
     } else if manager == "launchd" {
         let p = unit_path.to_string_lossy().to_string();
         let _ = Command::new("launchctl").args(["unload", &p]).status();
         run_cmd("launchctl", &["load", "-w", &p])?;
+        wait_for_unit_health(unit_path, Duration::from_secs(5));
         Ok(())
     } else {
         Ok(())
@@ -330,12 +343,16 @@ pub fn restart_service() -> Result<ServiceActionReport, String> {
     }
 
     if manager == "systemd-user" {
+        let _ = Command::new("systemctl")
+            .args(["--user", "reset-failed", SYSTEMD_UNIT_NAME])
+            .status();
         run_cmd("systemctl", &["--user", "restart", SYSTEMD_UNIT_NAME])?;
     } else if manager == "launchd" {
         let p = unit_path.to_string_lossy().to_string();
         let _ = Command::new("launchctl").args(["unload", &p]).status();
         run_cmd("launchctl", &["load", "-w", &p])?;
     }
+    wait_for_unit_health(&unit_path, Duration::from_secs(5));
 
     Ok(ServiceActionReport {
         manager: manager.to_string(),
@@ -344,6 +361,171 @@ pub fn restart_service() -> Result<ServiceActionReport, String> {
         changed: true,
         message: format!("restarted {manager} service"),
     })
+}
+
+/// If a persistent user service (`systemd --user` / `launchd`) is installed and configured
+/// for the same loopback `(listen, data_dir)`, starts/reuses that service instead of spawning
+/// a competing unmanaged `sophie serve` process that could race for the exclusive `rodedb` lock.
+///
+/// Returns `None` when no matching user service is installed (caller may spawn detached `serve`).
+pub fn try_start_installed_service_for(
+    listen: &str,
+    data_dir: &Path,
+) -> Option<Result<(), String>> {
+    let home = home_dir()?;
+    let (manager, unit_path) = unit_file_path_for_home(&home)?;
+    if !unit_path.is_file() {
+        return None;
+    }
+    let content = std::fs::read_to_string(&unit_path).ok()?;
+    let (unit_listen, unit_data_dir) = parse_service_target(&content)?;
+    if !service_target_matches(&unit_listen, &unit_data_dir, listen, data_dir) {
+        return None;
+    }
+
+    if manager == "systemd-user" {
+        let _ = Command::new("systemctl")
+            .args(["--user", "reset-failed", SYSTEMD_UNIT_NAME])
+            .status();
+        Some(run_cmd(
+            "systemctl",
+            &["--user", "start", SYSTEMD_UNIT_NAME],
+        ))
+    } else if manager == "launchd" {
+        let loaded = Command::new("launchctl")
+            .args(["list", LAUNCHD_LABEL])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if loaded {
+            Some(Ok(()))
+        } else {
+            let p = unit_path.to_string_lossy().to_string();
+            Some(run_cmd("launchctl", &["load", "-w", &p]))
+        }
+    } else {
+        None
+    }
+}
+
+/// Parses `--listen <ADDR>` and `--data-dir <PATH>` from either a systemd unit or launchd plist.
+pub fn parse_service_target(unit_contents: &str) -> Option<(String, PathBuf)> {
+    // systemd unit: ExecStart=... serve --listen <ADDR> --data-dir <PATH>
+    for line in unit_contents.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("ExecStart=") {
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            let mut listen = None;
+            let mut data_dir = None;
+            let mut i = 0;
+            while i < tokens.len() {
+                match tokens[i] {
+                    "--listen" if i + 1 < tokens.len() => {
+                        listen = Some(tokens[i + 1].to_string());
+                        i += 2;
+                    }
+                    "--data-dir" if i + 1 < tokens.len() => {
+                        data_dir = Some(PathBuf::from(tokens[i + 1]));
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            if let (Some(l), Some(d)) = (listen, data_dir) {
+                return Some((l, d));
+            }
+        }
+    }
+
+    // launchd plist: <string>--listen</string><string>...</string>
+    let mut strings = Vec::new();
+    let mut rest = unit_contents;
+    while let Some(start) = rest.find("<string>") {
+        let after = &rest[start + "<string>".len()..];
+        let Some(end) = after.find("</string>") else {
+            break;
+        };
+        strings.push(after[..end].trim().to_string());
+        rest = &after[end + "</string>".len()..];
+    }
+    let mut listen = None;
+    let mut data_dir = None;
+    let mut i = 0;
+    while i < strings.len() {
+        match strings[i].as_str() {
+            "--listen" if i + 1 < strings.len() => {
+                listen = Some(strings[i + 1].clone());
+                i += 2;
+            }
+            "--data-dir" if i + 1 < strings.len() => {
+                data_dir = Some(PathBuf::from(&strings[i + 1]));
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    match (listen, data_dir) {
+        (Some(l), Some(d)) => Some((l, d)),
+        _ => None,
+    }
+}
+
+fn service_target_matches(
+    unit_listen: &str,
+    unit_data_dir: &Path,
+    target_listen: &str,
+    target_data_dir: &Path,
+) -> bool {
+    let norm_unit_url = loopback_url_for_listen(unit_listen);
+    let norm_target_url = loopback_url_for_listen(target_listen);
+    if norm_unit_url != norm_target_url {
+        return false;
+    }
+    let unit_canon = std::fs::canonicalize(unit_data_dir).unwrap_or_else(|_| unit_data_dir.to_path_buf());
+    let target_canon =
+        std::fs::canonicalize(target_data_dir).unwrap_or_else(|_| target_data_dir.to_path_buf());
+    unit_canon == target_canon
+}
+
+fn wait_for_unit_health(unit_path: &Path, timeout: Duration) {
+    let Ok(content) = std::fs::read_to_string(unit_path) else {
+        return;
+    };
+    let Some((listen, _)) = parse_service_target(&content) else {
+        return;
+    };
+    let url = loopback_url_for_listen(&listen);
+    let Some(host_port) = url.strip_prefix("http://") else {
+        return;
+    };
+    let Ok(addr) = host_port.parse::<SocketAddr>() else {
+        return;
+    };
+
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if probe_health_tcp(addr) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(75));
+    }
+}
+
+fn probe_health_tcp(addr: SocketAddr) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let req = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    let Ok(n) = stream.read(&mut buf) else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
 }
 
 /// Restarts the user service if installed; returns `Ok(true)` if restarted, `Ok(false)` if not installed.
@@ -462,10 +644,42 @@ mod tests {
         let data = Path::new("/home/dev/.local/share/sophie");
         let unit = render_systemd_unit(bin, "127.0.0.1:47291", data);
         assert!(unit.contains("ExecStart=/home/dev/.local/bin/sophie serve --listen 127.0.0.1:47291 --data-dir /home/dev/.local/share/sophie"));
+        assert!(unit.contains("StartLimitIntervalSec=0"));
+        assert!(unit.contains("Restart=always"));
+        assert!(unit.contains("RestartSec=3"));
+        assert!(unit.contains("TimeoutStopSec=10"));
         assert!(unit.contains("WantedBy=default.target"));
+        assert_eq!(
+            parse_service_target(&unit),
+            Some(("127.0.0.1:47291".to_string(), data.to_path_buf()))
+        );
 
         let plist = render_launchd_plist(bin, "127.0.0.1:47291", data);
         assert!(plist.contains("<string>dev.sophie.server</string>"));
         assert!(plist.contains("<string>/home/dev/.local/bin/sophie</string>"));
+        assert!(plist.contains("<key>ThrottleInterval</key>"));
+        assert_eq!(
+            parse_service_target(&plist),
+            Some(("127.0.0.1:47291".to_string(), data.to_path_buf()))
+        );
+
+        assert!(service_target_matches(
+            "0.0.0.0:47291",
+            data,
+            "127.0.0.1:47291",
+            data
+        ));
+        assert!(!service_target_matches(
+            "127.0.0.1:47291",
+            data,
+            "127.0.0.1:48000",
+            data
+        ));
+        assert!(!service_target_matches(
+            "127.0.0.1:47291",
+            data,
+            "127.0.0.1:47291",
+            Path::new("/tmp/other-sophie")
+        ));
     }
 }

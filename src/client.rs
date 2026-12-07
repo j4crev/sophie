@@ -53,6 +53,30 @@ impl SophieClient {
             ));
         };
 
+        // If a persistent user service (`systemd --user` / `launchd`) is installed for this
+        // same `(listen, data_dir)`, start/reuse it instead of spawning a competing unmanaged
+        // `sophie serve` process that could race for the exclusive `rodedb` database lock.
+        let listen_check = listen.clone();
+        let data_dir_check = self.data_dir.clone();
+        let managed = tokio::task::spawn_blocking(move || {
+            crate::service::try_start_installed_service_for(&listen_check, &data_dir_check)
+        })
+        .await
+        .map_err(|e| format!("service check task panicked: {e}"))?;
+
+        if let Some(res) = managed {
+            res.map_err(|e| format!("failed to start installed sophie user service: {e}"))?;
+            for _ in 0..50 {
+                if self.ping().await {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            return Err(format!(
+                "started installed sophie user service on {listen}, but `/health` did not respond within 5s"
+            ));
+        }
+
         let exe = std::env::current_exe()
             .map_err(|e| format!("cannot locate current sophie binary: {e}"))?;
 
