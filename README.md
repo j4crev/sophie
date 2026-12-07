@@ -61,12 +61,11 @@ curl -fsSL https://raw.githubusercontent.com/j4crev/sophie/main/install.sh | sh
 cargo build --profile dist
 install -m 755 target/dist/sophie ~/.local/bin/sophie
 
-# One-command setup: install user service, register MCP in detected coding agents,
-# and optionally watch your workspace folder
-sophie init --watch ~/code
+# One-command setup: install user service and register MCP in detected coding agents
+sophie init
 ```
 
-`sophie init` is strictly additive and safe to re-run anytime—if you install a new coding agent later, running `sophie init` again registers the new harness while leaving already-configured harnesses untouched. Run `sophie doctor` anytime to verify your setup, or `sophie upgrade` to update to the latest release and restart the service.
+`sophie init` is strictly additive and safe to re-run anytime—if you install a new coding agent later, running `sophie init` again registers the new harness while leaving already-configured harnesses untouched. Repositories are auto-discovered from your coding agents (and any repo you query with `sophie`), or you can add a workspace folder explicitly with `sophie watch add <dir>`. Run `sophie doctor` anytime to verify your setup, or `sophie upgrade` to update to the latest release and restart the service.
 
 ### 2. Harvest a repository
 
