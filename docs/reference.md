@@ -231,7 +231,7 @@ sophie harvest --no-pr
 
 ## `sophie pending`
 
-Lists uncodified harvested signals (`status = 'pending'`) ordered by truth precedence (**Authority 1 PRs → Authority 2 git commits → Authority 3 session steers**), along with automatic **conflict hints** whenever a PR overlaps a session steer's branch or file paths.
+Lists uncodified harvested signals (`status = 'pending'`) ordered by truth precedence (**Authority 1 PRs → Authority 2 git commits → Authority 3 session steers**), along with automatic **conflict hints** whenever a PR overlaps a session steer's branch or file paths. Conflict hints cross-check the full pending PR/session set for the scoped repo(s), so `--limit`, `--offset`, or `--source` never hides an overlap for events on the returned page.
 
 **Why use it:** Starting point for a manual or scheduled retro pass—lets you or an agent triage what's worth distilling into L0 `lessons` or hardening into tests/CI/scripts, and dismiss low-signal noise.
 
@@ -239,10 +239,10 @@ Lists uncodified harvested signals (`status = 'pending'`) ordered by truth prece
 # Review pending items for the current repo
 sophie pending
 
-# Review across all tracked repos
-sophie pending --all --limit 80
+# Page across all tracked repos
+sophie pending --all --limit 80 --offset 0
 
-# Focus only on high-authority PR review comments
+# Focus only on high-authority PR review comments (still emits PR-vs-session conflict hints)
 sophie pending --all --source pr_review
 ```
 
@@ -252,7 +252,8 @@ sophie pending --all --source pr_review
 | `--all` | bool | `false` | Show pending events across all tracked repositories. |
 | `--source <KIND>` | string | none | Filter by `pr_description`, `pr_review`, `git_commit`, or `session_steer`. |
 | `--limit <N>` | integer | `40` | Maximum pending events to return (capped at 200). |
-| `--json` | bool | `false` | Print machine-readable JSON including `conflict_hints` and `precedence_rule`. |
+| `--offset <N>` | integer | `0` | Row offset for paginating through pending events. |
+| `--json` | bool | `false` | Print machine-readable JSON (`events`, `total_pending`, `offset`, `conflict_hints`, `precedence_rule`). |
 
 ---
 
@@ -544,19 +545,21 @@ sophie eval --repo j4crev/rodedb --scale 5000
 
 Every query and write command is exposed natively over `bebox`'s Streamable HTTP `/mcp` endpoint (supporting MCP `2025-03-26`, `2025-06-18`, `2025-11-25`, and `2026-07-28`), along with 4 Ephemeral CoW Branch tools from `bebox`:
 
-| MCP Tool | Equivalent CLI | Read-Only | Purpose |
-| :--- | :--- | :---: | :--- |
-| `sophie_recall` | `sophie recall` | Yes | L0 hot lessons + L1 raw-event scent pointers |
-| `sophie_search` | `sophie search` | Yes | L2 BM25 search across all `raw_events` |
-| `sophie_sql` | `sophie sql` | Yes | L2 strictly read-only SQL over `rodedb` |
-| `sophie_pending` | `sophie pending` | Yes | Uncodified pending queue + PR-vs-session conflict hints |
-| `sophie_learn` | `sophie learn` | No | Save L0 rule / `dead_end`, consume events, supersede old lessons |
-| `sophie_codify` | `sophie codify` | No | Mark lesson hardened (`test`, `script`, `ci`, `skill`, `doc`) |
-| `sophie_supersede` | `sophie supersede` | No | Retire an older lesson in favor of a higher-authority one |
-| `sophie_feedback` | `sophie feedback` | No | Vote `helpful`/`harmful` or `dismiss` lessons/events |
-| `sophie_status` | `sophie status` | Yes | Global or per-repo flywheel metrics & codification ratio |
-| `sophie_metrics` | `sophie metrics` | Yes | Live telemetry, recall hit rates, latency/token cost, steer trend & repeat-mistake alerts |
-| `branch_create` | — | No | Fork 1+ isolated CoW branches over `rodedb` in microseconds (`ttl_secs`, `from_branch`) |
-| `branch_call` | — | No | Execute a single inner MCP tool or an ordered sequential batch (`calls: [...]`) inside a branch in one round-trip |
-| `branch_diff` | — | Yes | Inspect structured `[sql]` row puts/deletes produced inside a branch |
-| `branch_rm` | — | No | Destroy an ephemeral branch and release its snapshot pins immediately |
+| MCP Tool | Equivalent CLI | Read-Only | Key MCP Parameters | Purpose |
+| :--- | :--- | :---: | :--- | :--- |
+| `sophie_recall` | `sophie recall` | Yes | `repo`, `query`, `paths`, `include_global`, `include_codified`, `limit`, `scent_limit` | L0 hot lessons + L1 raw-event scent pointers |
+| `sophie_search` | `sophie search` | Yes | `query`, `repo`, `source_kind`, `paths`, `include_dismissed`, `limit` | L2 BM25 search across all `raw_events` |
+| `sophie_sql` | `sophie sql` | Yes | `sql` (req), `max_rows` | L2 strictly read-only SQL over `rodedb` |
+| `sophie_pending` | `sophie pending` | Yes | `repo`, `source_kind`, `limit`, `offset` | Uncodified pending queue + PR-vs-session conflict hints |
+| `sophie_learn` | `sophie learn` | No | `title` (req), `body` (req), `repo`, `scope`, `kind`, `authority`, `paths`, `durable_ref`, `consume_event_ids`, `supersedes` | Save L0 rule / `dead_end`, consume events, supersede old lessons |
+| `sophie_codify` | `sophie codify` | No | `lesson_id` (req), `kind` (req), `path` (req), `commit` | Mark lesson hardened (`test`, `script`, `ci`, `skill`, `doc`) |
+| `sophie_supersede` | `sophie supersede` | No | `old_lesson_id` (req), `new_lesson_id` (req) | Retire an older lesson in favor of a higher-authority one |
+| `sophie_feedback` | `sophie feedback` | No | `vote` (req), `lesson_id`, `event_ids` | Vote `helpful`/`harmful` or `dismiss` lessons/events |
+| `sophie_status` | `sophie status` | Yes | `repo` | Global or per-repo flywheel metrics & codification ratio |
+| `sophie_metrics` | `sophie metrics` | Yes | `repo`, `days` | Live telemetry, recall hit rates, latency/token cost, steer trend & repeat-mistake alerts |
+| `branch_create` | — | No | `count`, `from_branch`, `ttl_secs`, `outbound` | Fork 1+ isolated CoW branches over `rodedb` in microseconds |
+| `branch_call` | — | No | `branch_id` (req), `branch_token` (req), `tool`/`arguments` or `calls` (max 64) | Execute a single inner MCP tool or an ordered sequential batch inside a branch |
+| `branch_diff` | — | Yes | `branch_id` (req), `branch_token` (req) | Inspect structured `[sql]` row puts/deletes produced inside a branch |
+| `branch_rm` | — | No | `branch_id` (req), `branch_token` (req) | Destroy an ephemeral branch and release its snapshot pins immediately |
+
+> **CLI vs. MCP parameter names:** MCP inputs are validated strictly against JSON Schema ([config/bebox.toml](../config/bebox.toml)). In particular, `sophie_learn` takes `consume_event_ids` (CLI `--consume`) and `durable_ref` (CLI `--ref`), `sophie_feedback` takes `event_ids` (CLI `--event`) and `lesson_id` (CLI `--lesson`), and `branch_call` batches are capped at `max_batch_calls = 64` (branches are ephemeral dry-run sandboxes and cannot be merged back into main).

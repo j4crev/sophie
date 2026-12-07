@@ -1036,47 +1036,89 @@ pub fn pending(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
     };
     input.repo = normalize_and_register_repo(input.repo.as_deref(), host);
     let limit = input.limit.clamp(1, 200) as i64;
+    let offset = input.offset as i64;
 
-    let res = match (&input.repo, &input.source_kind) {
-        (Some(repo), Some(kind)) if !repo.is_empty() && !kind.is_empty() => host.sql_query(
+    let repo_filter = input.repo.as_deref().filter(|s| !s.is_empty());
+    let kind_filter = input.source_kind.as_deref().filter(|s| !s.is_empty());
+
+    let count_res = match (repo_filter, kind_filter) {
+        (Some(repo), Some(kind)) => host.sql_query(
+            "SELECT COUNT(*) AS cnt
+             FROM raw_events
+             WHERE repo_id = $1 AND status = 'pending' AND source_kind = $2",
+            &[Value::String(repo.to_string()), Value::String(kind.to_string())],
+        ),
+        (Some(repo), None) => host.sql_query(
+            "SELECT COUNT(*) AS cnt
+             FROM raw_events
+             WHERE repo_id = $1 AND status = 'pending'",
+            &[Value::String(repo.to_string())],
+        ),
+        (None, Some(kind)) => host.sql_query(
+            "SELECT COUNT(*) AS cnt
+             FROM raw_events
+             WHERE status = 'pending' AND source_kind = $1",
+            &[Value::String(kind.to_string())],
+        ),
+        (None, None) => host.sql_query(
+            "SELECT COUNT(*) AS cnt
+             FROM raw_events
+             WHERE status = 'pending'",
+            &[],
+        ),
+    };
+    let total_pending = count_res
+        .ok()
+        .and_then(|v| {
+            rows_from(&v)
+                .first()
+                .and_then(|r| r.get("cnt"))
+                .and_then(Value::as_i64)
+        })
+        .unwrap_or(0)
+        .max(0) as usize;
+
+    let res = match (repo_filter, kind_filter) {
+        (Some(repo), Some(kind)) => host.sql_query(
             "SELECT id, repo_id, source_kind, authority, signal_kind, title, body,
                     branch, durable_ref, paths, status, occurred_at
              FROM raw_events
              WHERE repo_id = $1 AND status = 'pending' AND source_kind = $2
              ORDER BY authority ASC, occurred_at DESC
-             LIMIT $3",
+             LIMIT $3 OFFSET $4",
             &[
-                Value::String(repo.clone()),
-                Value::String(kind.clone()),
+                Value::String(repo.to_string()),
+                Value::String(kind.to_string()),
                 json!(limit),
+                json!(offset),
             ],
         ),
-        (Some(repo), _) if !repo.is_empty() => host.sql_query(
+        (Some(repo), None) => host.sql_query(
             "SELECT id, repo_id, source_kind, authority, signal_kind, title, body,
                     branch, durable_ref, paths, status, occurred_at
              FROM raw_events
              WHERE repo_id = $1 AND status = 'pending'
              ORDER BY authority ASC, occurred_at DESC
-             LIMIT $2",
-            &[Value::String(repo.clone()), json!(limit)],
+             LIMIT $2 OFFSET $3",
+            &[Value::String(repo.to_string()), json!(limit), json!(offset)],
         ),
-        (_, Some(kind)) if !kind.is_empty() => host.sql_query(
+        (None, Some(kind)) => host.sql_query(
             "SELECT id, repo_id, source_kind, authority, signal_kind, title, body,
                     branch, durable_ref, paths, status, occurred_at
              FROM raw_events
              WHERE status = 'pending' AND source_kind = $1
              ORDER BY authority ASC, occurred_at DESC
-             LIMIT $2",
-            &[Value::String(kind.clone()), json!(limit)],
+             LIMIT $2 OFFSET $3",
+            &[Value::String(kind.to_string()), json!(limit), json!(offset)],
         ),
-        _ => host.sql_query(
+        (None, None) => host.sql_query(
             "SELECT id, repo_id, source_kind, authority, signal_kind, title, body,
                     branch, durable_ref, paths, status, occurred_at
              FROM raw_events
              WHERE status = 'pending'
              ORDER BY authority ASC, occurred_at DESC
-             LIMIT $1",
-            &[json!(limit)],
+             LIMIT $1 OFFSET $2",
+            &[json!(limit), json!(offset)],
         ),
     };
 
@@ -1086,33 +1128,87 @@ pub fn pending(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
     };
 
     let events: Vec<RawEventView> = rows_from(&val).iter().map(row_to_raw_event).collect();
-    let conflict_hints = detect_pr_session_conflicts(&events);
+    let conflict_hints = detect_pr_session_conflicts_for_page(host, repo_filter, &events);
 
     HandlerResponse::json(
         200,
         json!(PendingResponse {
             events,
+            total_pending,
+            offset: input.offset,
             conflict_hints,
             precedence_rule: "Authority 1 (PR descriptions & review comments) trumps Authority 2 (git commits) and Authority 3 (session steers) whenever they conflict on the same topic, branch, or files.".to_string(),
         }),
     )
 }
 
-fn detect_pr_session_conflicts(events: &[RawEventView]) -> Vec<ConflictHint> {
-    let pr_events: Vec<&RawEventView> = events
+struct ConflictEventStub {
+    id: String,
+    repo_id: String,
+    branch: String,
+    paths: Vec<String>,
+}
+
+fn load_pending_stubs(
+    host: &dyn BoxHost,
+    repo_filter: Option<&str>,
+    authority_tier: i64,
+) -> Vec<ConflictEventStub> {
+    let res = match repo_filter {
+        Some(repo) => host.sql_query(
+            "SELECT id, repo_id, branch, paths
+             FROM raw_events
+             WHERE repo_id = $1 AND status = 'pending' AND authority = $2",
+            &[Value::String(repo.to_string()), json!(authority_tier)],
+        ),
+        None => host.sql_query(
+            "SELECT id, repo_id, branch, paths
+             FROM raw_events
+             WHERE status = 'pending' AND authority = $1",
+            &[json!(authority_tier)],
+        ),
+    };
+    let Ok(val) = res else {
+        return Vec::new();
+    };
+    rows_from(&val)
         .iter()
-        .filter(|e| e.authority == authority::PR)
-        .collect();
-    let session_events: Vec<&RawEventView> = events
+        .map(|row| ConflictEventStub {
+            id: col_str(row, "id"),
+            repo_id: col_str(row, "repo_id"),
+            branch: col_str(row, "branch"),
+            paths: col_str_vec(row, "paths"),
+        })
+        .collect()
+}
+
+/// Cross-checks PR (Authority 1) and session-steer (Authority 3) overlaps across the full
+/// pending set for the scoped repo(s), returning any conflicts that involve an event on the
+/// current page so `--limit`, `--offset`, or `--source` never hides PR-vs-session overlaps.
+fn detect_pr_session_conflicts_for_page(
+    host: &dyn BoxHost,
+    repo_filter: Option<&str>,
+    page_events: &[RawEventView],
+) -> Vec<ConflictHint> {
+    let page_has_pr_or_session = page_events
         .iter()
-        .filter(|e| e.authority == authority::SESSION_STEER)
-        .collect();
+        .any(|e| e.authority == authority::PR || e.authority == authority::SESSION_STEER);
+    if !page_has_pr_or_session {
+        return Vec::new();
+    }
+
+    let page_ids: HashSet<&str> = page_events.iter().map(|e| e.id.as_str()).collect();
+    let pr_events = load_pending_stubs(host, repo_filter, authority::PR);
+    let session_events = load_pending_stubs(host, repo_filter, authority::SESSION_STEER);
 
     let mut hints = Vec::new();
     for pr in &pr_events {
         let pr_paths: HashSet<&str> = pr.paths.iter().map(String::as_str).collect();
         for sess in &session_events {
             if pr.repo_id != sess.repo_id {
+                continue;
+            }
+            if !page_ids.contains(pr.id.as_str()) && !page_ids.contains(sess.id.as_str()) {
                 continue;
             }
             let same_branch = !pr.branch.is_empty()

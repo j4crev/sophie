@@ -170,7 +170,7 @@ name = "sophie_pending"
 description = "List uncodified harvested signals (PR descriptions/review comments, git commits, and session steers) ordered by authority (1=PR > 2=commit > 3=session), with conflict hints whenever a PR touches the same branch or files as earlier session steers."
 handler = "handlers/sophie.rs#pending"
 annotations = { read_only = true }
-input = { type = "object", properties = { repo = { type = "string", description = "Filter to a specific repo ID" }, source_kind = { type = "string", description = "Optional filter: pr_description, pr_review, git_commit, or session_steer" }, limit = { type = "integer", minimum = 1, maximum = 200, description = "Maximum pending events to return (default 40)" } } }
+input = { type = "object", properties = { repo = { type = "string", description = "Filter to a specific repo ID" }, source_kind = { type = "string", description = "Optional filter: pr_description, pr_review, git_commit, or session_steer" }, limit = { type = "integer", minimum = 1, maximum = 200, description = "Maximum pending events to return (default 40)" }, offset = { type = "integer", minimum = 0, description = "Optional row offset for paginating through pending events (default 0)" } } }
 
 [[mcp.tool]]
 name = "sophie_learn"

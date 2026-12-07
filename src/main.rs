@@ -317,6 +317,9 @@ enum Commands {
         /// Maximum pending events to return.
         #[arg(long, default_value_t = 40)]
         limit: usize,
+        /// Row offset for paginating through pending events.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
         /// Print machine-readable JSON output.
         #[arg(long)]
         json: bool,
@@ -864,6 +867,7 @@ async fn run(
             all,
             source,
             limit,
+            offset,
             json,
         } => {
             let client = SophieClient::new(url, data_dir, autostart);
@@ -879,6 +883,7 @@ async fn run(
                         repo: repo_id,
                         source_kind: source,
                         limit,
+                        offset,
                     },
                 )
                 .await?;
@@ -1442,7 +1447,14 @@ fn print_search(resp: &SearchResponse) {
 
 fn print_pending(resp: &PendingResponse) {
     if resp.events.is_empty() {
-        println!("No pending harvested events.");
+        if resp.total_pending > 0 && resp.offset > 0 {
+            println!(
+                "No pending events at offset {} ({} total pending).",
+                resp.offset, resp.total_pending
+            );
+        } else {
+            println!("No pending harvested events.");
+        }
         return;
     }
     println!("Precedence: {}\n", resp.precedence_rule);
@@ -1453,7 +1465,17 @@ fn print_pending(resp: &PendingResponse) {
         }
         println!();
     }
-    println!("Pending events ({}):\n", resp.events.len());
+    let total = resp.total_pending.max(resp.events.len());
+    if resp.offset > 0 || total > resp.events.len() {
+        println!(
+            "Pending events ({} of {}, offset {}):\n",
+            resp.events.len(),
+            total,
+            resp.offset
+        );
+    } else {
+        println!("Pending events ({}):\n", resp.events.len());
+    }
     for ev in &resp.events {
         println!(
             "- [{}] (A{} {} | {}) {}",

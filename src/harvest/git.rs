@@ -122,7 +122,11 @@ pub fn harvest_git(
             durable_ref: sha.to_string(),
             paths,
             occurred_at: ts_sec * 1000,
-            initial_status: None,
+            initial_status: if is_retro_worthy_commit(signal_kind) {
+                None
+            } else {
+                Some("archived".to_string())
+            },
         });
     }
 
@@ -165,5 +169,49 @@ pub fn classify_commit_signal(subject: &str) -> &'static str {
         "feat"
     } else {
         "commit"
+    }
+}
+
+/// Returns whether a harvested git commit should enter the `pending` retro queue.
+/// High-signal failure/correction commits (`revert`, `fix`, `perf`, `refactor`) enter `pending`;
+/// routine commits (`feat`, `chore`, `docs`, `test`, `commit`) archive directly into L2 so they
+/// remain fully searchable via `sophie search` / `sophie sql` without bloating the retro queue.
+pub fn is_retro_worthy_commit(signal_kind: &str) -> bool {
+    matches!(signal_kind, "revert" | "fix" | "perf" | "refactor")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lossless_commit_split_keeps_high_signal_pending_and_archives_routine() {
+        for subject in [
+            "fix(wal): handle truncated frame",
+            "Revert \"enable experimental cache\"",
+            "perf: avoid extra clone in hot loop",
+            "refactor(parser): unify token scanner",
+            "hotfix for release pipeline",
+        ] {
+            let kind = classify_commit_signal(subject);
+            assert!(
+                is_retro_worthy_commit(kind),
+                "expected `{subject}` ({kind}) to enter pending"
+            );
+        }
+
+        for subject in [
+            "feat: add --offset flag",
+            "chore: bump dependencies",
+            "docs: update reference table",
+            "test: add pagination coverage",
+            "initial commit",
+        ] {
+            let kind = classify_commit_signal(subject);
+            assert!(
+                !is_retro_worthy_commit(kind),
+                "expected `{subject}` ({kind}) to archive directly into L2"
+            );
+        }
     }
 }

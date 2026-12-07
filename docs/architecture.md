@@ -55,7 +55,7 @@ Every raw event and distilled lesson carries an explicit numeric `authority` tie
 | **2** | `git_commit` | All commits (`feat`, `fix`, `chore`, `refactor`, `revert`, `docs`, `test`, etc.) |
 | **3** | `session_steer`, `session_message` | Lowest authority — rich *why* and friction, superseded whenever contradicted by a PR |
 
-- **`pending` ordering & conflict hints:** `sophie pending` orders unprocessed events by `authority ASC, occurred_at DESC` and automatically cross-checks Authority-1 PR events against Authority-3 session steers. Whenever they share a non-default branch or overlap on file paths, `sophie` emits an explicit `ConflictHint` reminding the agent to prefer the PR decision over earlier session brainstorming.
+- **`pending` ordering & conflict hints:** `sophie pending` orders unprocessed events by `authority ASC, occurred_at DESC`, supports `limit`/`offset` pagination alongside `total_pending`, and cross-checks Authority-1 PR events against Authority-3 session steers across the full pending set for the scoped repo(s). Whenever they share a non-default branch or overlap on file paths, `sophie` emits an explicit `ConflictHint` reminding the agent to prefer the PR decision over earlier session brainstorming—even when paginated or filtered by `source_kind`.
 - **Supersession:** `sophie learn --supersedes <old_id>` or `sophie supersede <old_id> <new_id>` retires older lessons (`status = 'superseded'`), immediately excluding them from `sophie recall`.
 - **Self-contained memory:** Lessons never depend on ephemeral local session or thread IDs (which disappear when threads are pruned or when moving machines). They store self-contained text plus optional durable git commit SHAs or PR URLs.
 
@@ -66,7 +66,7 @@ Every raw event and distilled lesson carries an explicit numeric `authority` tie
 All harvesters are 100% deterministic, zero-LLM, and **watermarked** in the `watermarks` table so repeat runs only fetch deltas:
 
 1. **GitHub PRs & reviews (`github.rs`):** Queries `gh pr list` and `gh api repos/{owner}/{repo}/pulls/{num}/comments` for PR descriptions, top-level reviews, issue comments, and file-scoped inline review comments. Filters out bot PRs/comments (`dependabot`, `renovate`, `github-actions`, `*[bot]`) and trivial one-word approvals (`LGTM`, `+1`).
-2. **All Git commits (`git.rs`):** Walks `watermark..HEAD` (`--no-merges --name-only`) capturing commit subjects, bodies, touched paths, and signal classification (`revert`, `fix`, `chore`, `refactor`, `perf`, `test`, `docs`, `feat`, `commit`).
+2. **All Git commits (`git.rs`):** Walks `watermark..HEAD` (`--no-merges --name-only`) capturing commit subjects, bodies, touched paths, and signal classification (`revert`, `fix`, `chore`, `refactor`, `perf`, `test`, `docs`, `feat`, `commit`). High-signal commits (`revert`, `fix`, `perf`, `refactor`) enter `status = 'pending'`; routine commits (`feat`, `chore`, `docs`, `test`, `commit`) archive directly into L2 (`status = 'archived'`) so they stay searchable without bloating the retro queue.
 3. **Local coding-agent sessions (`src/harvest/sessions/`):** Auto-detects whichever harnesses are installed locally (all optional, strictly read-only):
    - **Claude Code (`claude.rs`):** `~/.claude/projects/*/*.jsonl`
    - **Codex CLI (`codex.rs`):** `~/.codex/sessions/**/*.jsonl`

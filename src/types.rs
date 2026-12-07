@@ -534,6 +534,8 @@ pub struct PendingRequest {
     pub source_kind: Option<String>,
     #[serde(default = "default_pending_limit")]
     pub limit: usize,
+    #[serde(default)]
+    pub offset: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -547,6 +549,10 @@ pub struct ConflictHint {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingResponse {
     pub events: Vec<RawEventView>,
+    #[serde(default)]
+    pub total_pending: usize,
+    #[serde(default)]
+    pub offset: usize,
     pub conflict_hints: Vec<ConflictHint>,
     pub precedence_rule: String,
 }

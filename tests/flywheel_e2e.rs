@@ -162,17 +162,59 @@ async fn end_to_end_flywheel_and_mcp() {
                 repo: Some("j4crev/rodedb".to_string()),
                 source_kind: None,
                 limit: 20,
+                offset: 0,
             },
         )
         .await
         .expect("pending succeeds");
     assert_eq!(pending.events.len(), 3);
+    assert_eq!(pending.total_pending, 3);
+    assert_eq!(pending.offset, 0);
     assert_eq!(pending.events[0].id, "pr_final_1");
     assert_eq!(pending.events[1].id, "git_chore_1");
     assert_eq!(pending.events[2].id, "t3_brainstorm_1");
     assert_eq!(pending.conflict_hints.len(), 1);
     assert_eq!(pending.conflict_hints[0].pr_event_id, "pr_final_1");
     assert_eq!(pending.conflict_hints[0].session_event_id, "t3_brainstorm_1");
+
+    // 2b. Pagination & cross-slice conflict hints: even with limit=1, source=pr_review, or offset=2,
+    //     PR-vs-session conflict hints must still be detected against the full pending set.
+    let page_pr_only: PendingResponse = client
+        .post_json(
+            "/v1/pending",
+            &PendingRequest {
+                repo: Some("j4crev/rodedb".to_string()),
+                source_kind: Some("pr_review".to_string()),
+                limit: 1,
+                offset: 0,
+            },
+        )
+        .await
+        .expect("pending source filter succeeds");
+    assert_eq!(page_pr_only.events.len(), 1);
+    assert_eq!(page_pr_only.total_pending, 1);
+    assert_eq!(page_pr_only.events[0].id, "pr_final_1");
+    assert_eq!(page_pr_only.conflict_hints.len(), 1);
+    assert_eq!(page_pr_only.conflict_hints[0].session_event_id, "t3_brainstorm_1");
+
+    let page_offset_session: PendingResponse = client
+        .post_json(
+            "/v1/pending",
+            &PendingRequest {
+                repo: Some("j4crev/rodedb".to_string()),
+                source_kind: None,
+                limit: 1,
+                offset: 2,
+            },
+        )
+        .await
+        .expect("pending offset pagination succeeds");
+    assert_eq!(page_offset_session.events.len(), 1);
+    assert_eq!(page_offset_session.total_pending, 3);
+    assert_eq!(page_offset_session.offset, 2);
+    assert_eq!(page_offset_session.events[0].id, "t3_brainstorm_1");
+    assert_eq!(page_offset_session.conflict_hints.len(), 1);
+    assert_eq!(page_offset_session.conflict_hints[0].pr_event_id, "pr_final_1");
 
     // 3. Learn an early tentative session lesson, then supersede it with the PR decision + add a global rule.
     let old_lesson: LearnResponse = client
