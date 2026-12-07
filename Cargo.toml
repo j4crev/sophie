@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Self-improving engineering flywheel CLI & MCP server backed by bebox and rodedb"
 license = "MIT"
+repository = "https://github.com/j4crev/sophie"
 
 [lib]
 name = "sophie"
@@ -14,9 +15,9 @@ name = "sophie"
 path = "src/main.rs"
 
 [dependencies]
-bebox-abi = { path = "../bebox/crates/bebox-abi" }
-bebox-core = { path = "../bebox/crates/bebox-core", default-features = false, features = ["sql"] }
-bebox-runtime = { path = "../bebox/crates/bebox-runtime", default-features = false, features = ["sql"] }
+bebox-abi = { git = "https://github.com/j4crev/bebox", tag = "v0.8.0" }
+bebox-core = { git = "https://github.com/j4crev/bebox", tag = "v0.8.0", default-features = false, features = ["sql"] }
+bebox-runtime = { git = "https://github.com/j4crev/bebox", tag = "v0.8.0", default-features = false, features = ["sql"] }
 
 bytes = "1.12.1"
 clap = { version = "4.6.7", features = ["derive", "env"] }

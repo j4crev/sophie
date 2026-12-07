@@ -1,0 +1,145 @@
+name: Release
+
+# A `v*` tag verifies Cargo.toml matches the tag, builds static Linux (musl)
+# and macOS binaries for `sophie`, signs build provenance attestations, and
+# publishes the archives + SHA-256 checksums to a GitHub Release so `install.sh`
+# and `sophie upgrade` work out of the box.
+# Running manually (`workflow_dispatch`) builds, tests, and uploads artifacts
+# without publishing a release.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+# Each job asks for only what it needs. Actions are pinned to commit SHAs.
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build sophie (${{ matrix.target }})
+    permissions:
+      contents: read
+      id-token: write # sign the build attestation
+      attestations: write
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Static musl binaries built natively on x86_64 and arm64 Linux
+          # runners so they run on any Linux distro (including Alpine).
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            smoke_test: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            smoke_test: true
+          # Both macOS architectures are built on Apple Silicon runners.
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            smoke_test: true
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            smoke_test: false
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCHIVE: sophie-${{ matrix.target }}.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify Cargo.toml version matches tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          PKG_VERSION="$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['package']['version'])")"
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          if [ "$PKG_VERSION" != "$TAG_VERSION" ]; then
+            echo "error: Cargo.toml version ($PKG_VERSION) does not match tag ($TAG_VERSION)" >&2
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install musl toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Build sophie (Linux musl)
+        if: runner.os == 'Linux'
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: cargo build --profile dist --locked --bin sophie --target "$TARGET"
+
+      - name: Build sophie (macOS)
+        if: runner.os == 'macOS'
+        run: cargo build --profile dist --locked --bin sophie --target "$TARGET"
+
+      - name: Smoke test binary
+        if: matrix.smoke_test
+        run: |
+          "target/$TARGET/dist/sophie" --version
+          "target/$TARGET/dist/sophie" doctor --json >/dev/null
+
+      # Names carry no version, so install.sh can fetch
+      # releases/latest/download/sophie-<target>.tar.gz.
+      - name: Package archive
+        run: |
+          mkdir -p dist
+          cp LICENSE "target/$TARGET/dist/"
+          tar -czf "dist/$ARCHIVE" -C "target/$TARGET/dist" sophie LICENSE
+          cd dist
+          if command -v sha256sum >/dev/null; then
+            sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+          else
+            shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
+          fi
+
+      # Records, signed by GitHub, that this workflow built the archive
+      # from this commit. `gh attestation verify` checks it; install.sh
+      # does when `gh` is available (SOPHIE_VERIFY).
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/${{ env.ARCHIVE }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sophie-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write # create the release and upload its assets
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: dist/*

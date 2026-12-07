@@ -42,7 +42,7 @@ pub fn default_antigravity_brain_dirs() -> Vec<PathBuf> {
 /// Discovers workspace/repository paths referenced in recent Antigravity conversation logs.
 pub fn discover_antigravity_project_paths(brain_dir: &Path) -> Vec<PathBuf> {
     let mut conv_dirs = list_conversation_dirs(brain_dir);
-    conv_dirs.sort_by(|a, b| file_mtime(&b.1).cmp(&file_mtime(&a.1)));
+    conv_dirs.sort_by_key(|a| std::cmp::Reverse(file_mtime(&a.1)));
 
     let mut found = BTreeSet::new();
     for (conv_dir, transcript) in conv_dirs.into_iter().take(50) {
@@ -71,7 +71,7 @@ pub fn harvest_antigravity_sessions_from(
     if conv_dirs.is_empty() {
         return Ok(SourceHarvest::default());
     }
-    conv_dirs.sort_by(|a, b| file_mtime(&b.1).cmp(&file_mtime(&a.1)));
+    conv_dirs.sort_by_key(|a| std::cmp::Reverse(file_mtime(&a.1)));
 
     let repo_dir = repo_dir_name(repo);
     let wm = watermark_iso.unwrap_or("");

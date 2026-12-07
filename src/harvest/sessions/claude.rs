@@ -88,7 +88,7 @@ pub fn harvest_claude_sessions_from(
         return Ok(SourceHarvest::default());
     }
 
-    candidate_files.sort_by(|a, b| file_mtime(&b.0).cmp(&file_mtime(&a.0)));
+    candidate_files.sort_by_key(|a| std::cmp::Reverse(file_mtime(&a.0)));
 
     let repo_dir = repo_dir_name(repo);
     let wm = watermark_iso.unwrap_or("");
@@ -251,5 +251,5 @@ fn file_mtime(path: &Path) -> SystemTime {
 }
 
 fn sort_newest_first(files: &mut [PathBuf]) {
-    files.sort_by(|a, b| file_mtime(b).cmp(&file_mtime(a)));
+    files.sort_by_key(|a| std::cmp::Reverse(file_mtime(a)));
 }

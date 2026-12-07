@@ -28,7 +28,7 @@ pub fn default_codex_sessions_dir() -> Option<PathBuf> {
 /// Discovers project working directories from recent Codex CLI session metadata headers.
 pub fn discover_codex_project_paths(sessions_dir: &Path) -> Vec<PathBuf> {
     let mut files = collect_jsonl_recursive(sessions_dir);
-    files.sort_by(|a, b| file_mtime(b).cmp(&file_mtime(a)));
+    files.sort_by_key(|a| std::cmp::Reverse(file_mtime(a)));
 
     let mut found = BTreeSet::new();
     for file in files.into_iter().take(50) {
@@ -55,7 +55,7 @@ pub fn harvest_codex_sessions_from(
     if files.is_empty() {
         return Ok(SourceHarvest::default());
     }
-    files.sort_by(|a, b| file_mtime(b).cmp(&file_mtime(a)));
+    files.sort_by_key(|a| std::cmp::Reverse(file_mtime(a)));
 
     let repo_dir = repo_dir_name(repo);
     let wm = watermark_iso.unwrap_or("");
