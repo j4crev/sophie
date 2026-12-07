@@ -75,3 +75,23 @@ CREATE INDEX IF NOT EXISTS idx_lessons_scope_status
     ON lessons (scope ASC, status ASC, authority ASC);
 CREATE FULLTEXT INDEX IF NOT EXISTS idx_lessons_fts
     ON lessons (search_text);
+
+-- Lightweight query telemetry recorded only on actual tool/CLI invocations (never while idle).
+CREATE TABLE IF NOT EXISTS tool_events (
+    id TEXT PRIMARY KEY,
+    tool TEXT NOT NULL,
+    repo_id TEXT NOT NULL,
+    query TEXT NOT NULL,
+    paths JSON NOT NULL,
+    l0_hits INT NOT NULL,
+    l1_hits INT NOT NULL,
+    l2_hits INT NOT NULL,
+    response_bytes INT NOT NULL,
+    latency_us INT NOT NULL,
+    created_at INT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tool_events_created
+    ON tool_events (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tool_events_tool
+    ON tool_events (tool ASC, created_at DESC);

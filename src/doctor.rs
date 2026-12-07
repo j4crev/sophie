@@ -104,6 +104,7 @@ pub async fn run_doctor(base_url: &str, data_dir: &Path) -> DoctorReport {
                 &SqlQueryRequest {
                     sql: "SELECT key FROM watermarks".to_string(),
                     max_rows: 500,
+                    record_metrics: false,
                 },
             )
             .await

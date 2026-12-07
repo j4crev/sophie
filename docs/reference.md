@@ -32,13 +32,15 @@ Run `sophie --help` or `sophie <command> --help` for built-in usage output.
   - [`sophie supersede`](#sophie-supersede)
   - [`sophie feedback`](#sophie-feedback)
   - [`sophie status`](#sophie-status)
+  - [`sophie metrics`](#sophie-metrics)
+  - [`sophie eval`](#sophie-eval)
 - [MCP Tool Mapping (including CoW Branches)](#mcp-tool-mapping-including-cow-branches)
 
 ---
 
 ## Conventions & Environment Variables
 
-- **Auto-starting local server:** Every client command (`harvest`, `watch`, `recall`, `search`, `sql`, `pending`, `learn`, `codify`, `supersede`, `feedback`, `status`, and `mcp`) pings `<url>/health`. If `--url` points to `127.0.0.1` or `localhost` and `sophie serve` isn't running, `sophie` spawns it detached in the background automatically unless `--no-autostart` is passed. Remote `--url` targets are never auto-started (`sophie doctor` is strictly read-only and never auto-starts).
+- **Auto-starting local server:** Every client command (`harvest`, `watch`, `recall`, `search`, `sql`, `pending`, `learn`, `codify`, `supersede`, `feedback`, `status`, `metrics`, `eval`, and `mcp`) pings `<url>/health`. If `--url` points to `127.0.0.1` or `localhost` and `sophie serve` isn't running, `sophie` spawns it detached in the background automatically unless `--no-autostart` is passed. Remote `--url` targets are never auto-started (`sophie doctor` is strictly read-only and never auto-starts).
 - **Repository resolution (`--repo`):** When omitted, most commands detect the git repository from the current working directory and derive its canonical slug (`owner/repo` from `origin`, or `local/<dirname>` if no remote exists). Passing a local git path resolves its slug and auto-registers the repo for background harvesting; passing a slug like `owner/repo` directly queries that repo from anywhere.
 - **Path matching (`--path` / `-p`):** Repeatable. Supports exact repo-relative paths (`src/wal.rs`), directory prefixes (`src/wal`), and globs (`src/wal*.rs`, `consensus/src/**`, `.github/workflows/*.yml`).
 - **Authority tiers (`--authority`):** Lower numbers win on conflict: `0` = `manual`, `1` = `pr` (PR descriptions & human review comments), `2` = `git_commit`, `3` = `session` (local coding-agent session steers/messages).
@@ -195,7 +197,7 @@ sophie serve --listen 127.0.0.1:48000 --data-dir /srv/sophie --harvest-interval 
 
 Runs a JSON-RPC 2.0 MCP server over `stdin`/`stdout` bridged to `sophie serve`'s native `bebox` `/mcp` endpoint.
 
-**Why use it:** Connects `sophie` directly into MCP hosts (Claude Code, Codex, Antigravity, OpenCode, T3 Code, Cursor) regardless of whether the host speaks MCP `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`, or `2026-07-28`. Exposes all 9 `sophie_*` tools plus all 4 `bebox` Ephemeral CoW Branch tools.
+**Why use it:** Connects `sophie` directly into MCP hosts (Claude Code, Codex, Antigravity, OpenCode, T3 Code, Cursor) regardless of whether the host speaks MCP `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`, or `2026-07-28`. Exposes all 10 `sophie_*` tools plus all 4 `bebox` Ephemeral CoW Branch tools.
 
 ```sh
 # Typically configured in your MCP host (or automatically via `sophie init`):
@@ -362,6 +364,7 @@ sophie sql "SELECT id, title, recall_count, status FROM lessons ORDER BY recall_
 - `repos(id, root_path, remote_url, updated_at)`
 - `watched_dirs(path, created_at)`
 - `watermarks(key, cursor, updated_at)`
+- `tool_events(id, tool, repo_id, query, paths, l0_hits, l1_hits, latency_ms, response_bytes, created_at)`
 
 | Arg / Flag | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -502,6 +505,58 @@ sophie status --repo j4crev/rodedb
 
 ---
 
+## `sophie metrics`
+
+Shows live telemetry and longitudinal ROI metrics from `tool_events`, `lessons`, and `raw_events`: tool call counts, `recall` L0 and L0+L1 hit rates, p50/p95 latency, average response bytes and estimated tokens per recall, recent zero-hit recalls, lesson utilization and codification ratio, weekly human steer-ratio trend (`session_steer / (session_steer + session_message)`), and a repeat-mistake detector flagging steers or PR reviews that occurred *after* an L0 lesson was saved and touched overlapping file paths.
+
+Telemetry is recorded only on real CLI/MCP invocations (internal queries, background harvest sweeps, and `sophie eval` pass `record_metrics: false` to preserve zero idle writes).
+
+```sh
+# 30-day telemetry & ROI across all repos
+sophie metrics
+
+# All-time metrics for a single repository
+sophie metrics --repo j4crev/rodedb --days 0
+```
+
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--repo <PATH\|ID>` | string | none | Filter telemetry and trends to a specific repo path or canonical ID. |
+| `--all` | bool | `false` | Explicitly show metrics across all repositories. |
+| `--days <N>` | integer | `30` | Lookback window in days for `tool_events` and weekly trends (`0` = all time). |
+| `--json` | bool | `false` | Print machine-readable JSON (`MetricsResponse`). |
+
+---
+
+## `sophie eval`
+
+Runs a deterministic, zero-LLM-cost retrieval quality and optional scale benchmark against your live `sophie` store without polluting telemetry or `lessons.recall_count`:
+
+- **L0 Path-Only ("unknown unknowns"):** Materializes each lesson's path/glob patterns into concrete probe paths and measures Recall@1, Recall@3, MRR, latency, and estimated token cost.
+- **L0 Keyword-Only (BM25):** Extracts distinctive body terms from each lesson and measures BM25 ranking quality.
+- **L0 Hybrid (Path + Keyword):** Combines concrete path probes with distinctive query terms.
+- **Supersession integrity:** Verifies superseded lessons never leak into `recall` results and checks whether winning lessons surface.
+- **Abstention / noise probe:** Queries an unrelated phrase + unrelated path to check false-positive behavior.
+- **L2 Search precision:** Samples `raw_events` across `source_kind`s and measures Recall@1, Recall@5, MRR, and latency.
+- **Synthetic scale benchmark (`--scale <N>`):** Spins up an isolated ephemeral `sophie` server in a temp directory, ingests `N` synthetic events + lessons, and measures ingest throughput and L0/L2 query p50/p95 latency without touching your live store.
+
+```sh
+# Evaluate retrieval quality across all live repos
+sophie eval
+
+# Evaluate a single repo + run an isolated 5,000-event synthetic scale test
+sophie eval --repo j4crev/rodedb --scale 5000
+```
+
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--repo <PATH\|ID>` | string | none | Scope live corpus evaluation to a single repository. |
+| `--all` | bool | `false` | Explicitly evaluate across all repositories. |
+| `--scale <N>` | integer | none | Run an additional isolated synthetic scale benchmark with `N` generated `raw_events`. |
+| `--json` | bool | `false` | Print machine-readable JSON (`EvalReport`). |
+
+---
+
 ## MCP Tool Mapping (including CoW Branches)
 
 Every query and write command is exposed natively over `bebox`'s `/mcp` endpoint (and bridged via `sophie mcp`), plus 4 Ephemeral CoW Branch tools from `bebox`:
@@ -517,6 +572,7 @@ Every query and write command is exposed natively over `bebox`'s `/mcp` endpoint
 | `sophie_supersede` | `sophie supersede` | No | Retire an older lesson in favor of a higher-authority one |
 | `sophie_feedback` | `sophie feedback` | No | Vote `helpful`/`harmful` or `dismiss` lessons/events |
 | `sophie_status` | `sophie status` | Yes | Global or per-repo flywheel metrics & codification ratio |
+| `sophie_metrics` | `sophie metrics` | Yes | Live telemetry, recall hit rates, latency/token cost, steer trend & repeat-mistake alerts |
 | `branch_create` | — | No | Fork 1+ isolated CoW branches over `rodedb` in microseconds (`ttl_secs`, `from_branch`) |
 | `branch_call` | — | No | Execute a single inner MCP tool or an ordered sequential batch (`calls: [...]`) inside a branch in one round-trip |
 | `branch_diff` | — | Yes | Inspect structured `[sql]` row puts/deletes produced inside a branch |

@@ -1,4 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use bebox_abi::{BoxHost, HandlerRequest, HandlerResponse};
 use bebox_runtime::BeboxEngine;
@@ -9,13 +11,16 @@ use crate::harvest::{resolve_repo_meta, truncate_chars};
 use crate::types::{
     CodifyRequest, CodifyResponse, ConflictHint, EventScent, FeedbackRequest, FeedbackResponse,
     HarvestBatchRequest, HarvestBatchResponse, LearnRequest, LearnResponse, LessonView,
-    PendingRequest, PendingResponse, RawEventView, RecallRequest, RecallResponse,
-    RegisterRepoResponse, RepoMeta, SearchRequest, SearchResponse, SqlQueryRequest,
-    SqlQueryResponse, StatusRequest, StatusResponse, SupersedeRequest, SupersedeResponse,
-    WatchDirEntry, WatchListResponse, WatchMutateRequest, WatchMutateResponse, WatermarkGetRequest,
-    WatermarkResponse, WatermarkSetRequest, authority, build_search_text, deterministic_id,
-    path_match_score, sanitize_fts_query, validate_readonly_sql,
+    MetricsRequest, MetricsResponse, MissedRecallEntry, PendingRequest, PendingResponse,
+    RawEventView, RecallRequest, RecallResponse, RegisterRepoResponse, RepeatMistakeEntry,
+    RepoMeta, SearchRequest, SearchResponse, SqlQueryRequest, SqlQueryResponse, StatusRequest,
+    StatusResponse, SupersedeRequest, SupersedeResponse, ToolCountEntry, WatchDirEntry,
+    WatchListResponse, WatchMutateRequest, WatchMutateResponse, WatermarkGetRequest,
+    WatermarkResponse, WatermarkSetRequest, WeeklySteerBucket, authority, build_search_text,
+    deterministic_id, path_match_score, sanitize_fts_query, validate_readonly_sql,
 };
+
+static TELEMETRY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn register_all(engine: &BeboxEngine) {
     engine.native.register("handlers/sophie.rs#register_repo", register_repo);
@@ -34,6 +39,44 @@ pub fn register_all(engine: &BeboxEngine) {
     engine.native.register("handlers/sophie.rs#supersede", supersede);
     engine.native.register("handlers/sophie.rs#feedback", feedback);
     engine.native.register("handlers/sophie.rs#status", status);
+    engine.native.register("handlers/sophie.rs#metrics", metrics);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_tool_event(
+    host: &dyn BoxHost,
+    tool: &str,
+    repo_id: Option<&str>,
+    query: &str,
+    paths: &[String],
+    l0_hits: usize,
+    l1_hits: usize,
+    l2_hits: usize,
+    response_bytes: usize,
+    latency_us: u128,
+) {
+    let now = host.now_ms() as i64;
+    let seq = TELEMETRY_SEQ.fetch_add(1, Ordering::Relaxed);
+    let id = format!("tev_{now}_{seq}");
+    let _ = host.sql_exec(
+        "INSERT INTO tool_events (
+            id, tool, repo_id, query, paths, l0_hits, l1_hits, l2_hits,
+            response_bytes, latency_us, created_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        &[
+            Value::String(id),
+            Value::String(tool.to_string()),
+            Value::String(repo_id.unwrap_or("").to_string()),
+            Value::String(truncate_chars(query, 240)),
+            json!(paths),
+            json!(l0_hits as i64),
+            json!(l1_hits as i64),
+            json!(l2_hits as i64),
+            json!(response_bytes as i64),
+            json!(latency_us.min(i64::MAX as u128) as i64),
+            json!(now),
+        ],
+    );
 }
 
 fn parse_body<T: DeserializeOwned>(req: &HandlerRequest) -> Result<T, HandlerResponse> {
@@ -482,6 +525,7 @@ pub fn ingest_harvest(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerRespon
 }
 
 pub fn recall(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
+    let started = Instant::now();
     let mut input: RecallRequest = match parse_body(req) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -570,7 +614,7 @@ pub fn recall(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
     }
 
     // Filter out superseded/dismissed and enforce repo/scope/codified filters.
-    let mut filtered: Vec<LessonView> = candidates
+    let filtered: Vec<LessonView> = candidates
         .into_iter()
         .filter(|l| {
             if l.status == "superseded" || l.status == "dismissed" {
@@ -593,16 +637,15 @@ pub fn recall(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
         .collect();
 
     // Rank: BM25 relevance + surgical path match + authority precedence + net helpfulness + codified bonus.
-    for l in &mut filtered {
+    // Track whether each candidate actually matched the caller's query or path filter so we
+    // can cleanly abstain instead of leaking unrelated lessons into the agent's context window.
+    let mut scored_lessons: Vec<(LessonView, bool, bool)> = Vec::with_capacity(filtered.len());
+    for mut l in filtered {
         let bm25_bonus = l.score * 4.0;
         let path_bonus = path_match_score(&l.paths, &input.paths);
         // If caller asked for specific paths and lesson has non-empty paths that don't match at all, demote it.
-        let path_mismatch_penalty =
-            if !input.paths.is_empty() && !l.paths.is_empty() && path_bonus == 0.0 {
-                -5.0
-            } else {
-                0.0
-            };
+        let path_mismatch = !input.paths.is_empty() && !l.paths.is_empty() && path_bonus == 0.0;
+        let path_mismatch_penalty = if path_mismatch { -5.0 } else { 0.0 };
         let authority_bonus = match l.authority {
             0 => 3.5, // manual
             1 => 3.0, // PR decision
@@ -631,6 +674,7 @@ pub fn recall(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
             0.0
         };
 
+        let matched_query_or_path = bm25_bonus > 0.0 || query_fallback > 0.0 || path_bonus > 0.0;
         l.score = bm25_bonus
             + query_fallback
             + path_bonus
@@ -640,15 +684,27 @@ pub fn recall(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
             + codified_bonus
             + dead_end_bonus
             + hotness_bonus;
+        scored_lessons.push((l, matched_query_or_path, path_mismatch));
     }
 
-    // If a query was supplied, drop rows with zero textual relevance AND zero path relevance.
-    if sanitized_query.is_some() {
-        let has_any_positive = filtered.iter().any(|l| l.score > 4.0);
-        if has_any_positive {
-            filtered.retain(|l| l.score > 3.5);
-        }
-    }
+    // Abstention & surgical path filtering:
+    // - If a query was supplied, keep only lessons with actual textual or path relevance
+    //   (cleanly returns 0 lessons on zero-match queries instead of leaking unrelated rules).
+    // - If only paths were supplied (no query), drop lessons scoped to *other* paths while
+    //   keeping matching-path lessons and unscoped repo/global invariants.
+    let mut filtered: Vec<LessonView> = scored_lessons
+        .into_iter()
+        .filter(|(_, matched_query_or_path, path_mismatch)| {
+            if sanitized_query.is_some() {
+                *matched_query_or_path
+            } else if !input.paths.is_empty() {
+                !*path_mismatch
+            } else {
+                true
+            }
+        })
+        .map(|(l, _, _)| l)
+        .collect();
 
     filtered.sort_by(|a, b| {
         b.score
@@ -661,20 +717,22 @@ pub fn recall(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
     let total_matched = filtered.len();
     filtered.truncate(limit);
 
-    // Update L0 hot-cache access counters for returned lessons.
-    let now = host.now_ms() as i64;
-    for l in &mut filtered {
-        if host
-            .sql_exec(
-                "UPDATE lessons
-                 SET recall_count = recall_count + 1, last_recalled_at = $2
-                 WHERE id = $1",
-                &[Value::String(l.id.clone()), json!(now)],
-            )
-            .is_ok()
-        {
-            l.recall_count += 1;
-            l.last_recalled_at = now;
+    // Update L0 hot-cache access counters for returned lessons (skipped during `sophie eval`).
+    if input.record_metrics {
+        let now = host.now_ms() as i64;
+        for l in &mut filtered {
+            if host
+                .sql_exec(
+                    "UPDATE lessons
+                     SET recall_count = recall_count + 1, last_recalled_at = $2
+                     WHERE id = $1",
+                    &[Value::String(l.id.clone()), json!(now)],
+                )
+                .is_ok()
+            {
+                l.recall_count += 1;
+                l.last_recalled_at = now;
+            }
         }
     }
 
@@ -713,14 +771,30 @@ pub fn recall(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
         Vec::new()
     };
 
-    HandlerResponse::json(
-        200,
-        json!(RecallResponse {
-            lessons: filtered,
-            total_matched,
-            related_events,
-        }),
-    )
+    let l0_hits = filtered.len();
+    let l1_hits = related_events.len();
+    let body = json!(RecallResponse {
+        lessons: filtered,
+        total_matched,
+        related_events,
+    });
+    if input.record_metrics {
+        let resp_bytes = serde_json::to_vec(&body).map(|b| b.len()).unwrap_or(0);
+        record_tool_event(
+            host,
+            "recall",
+            input.repo.as_deref(),
+            input.query.as_deref().unwrap_or(""),
+            &input.paths,
+            l0_hits,
+            l1_hits,
+            0,
+            resp_bytes,
+            started.elapsed().as_micros(),
+        );
+    }
+
+    HandlerResponse::json(200, body)
 }
 
 /// Shared L2 raw_events search helper (BM25 + path/repo/source filters across pending, processed, and archived events).
@@ -863,6 +937,7 @@ fn search_raw_events_internal(
 }
 
 pub fn search(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
+    let started = Instant::now();
     let mut input: SearchRequest = match parse_body(req) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -886,16 +961,31 @@ pub fn search(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
     );
 
     let events: Vec<RawEventView> = scored.into_iter().map(|(ev, _)| ev).collect();
-    HandlerResponse::json(
-        200,
-        json!(SearchResponse {
-            events,
-            total_matched,
-        }),
-    )
+    let l2_hits = events.len();
+    let body = json!(SearchResponse {
+        events,
+        total_matched,
+    });
+    if input.record_metrics {
+        let resp_bytes = serde_json::to_vec(&body).map(|b| b.len()).unwrap_or(0);
+        record_tool_event(
+            host,
+            "search",
+            input.repo.as_deref(),
+            input.query.as_deref().unwrap_or(""),
+            &input.paths,
+            0,
+            0,
+            l2_hits,
+            resp_bytes,
+            started.elapsed().as_micros(),
+        );
+    }
+    HandlerResponse::json(200, body)
 }
 
 pub fn sql_query(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
+    let started = Instant::now();
     let input: SqlQueryRequest = match parse_body(req) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -916,14 +1006,27 @@ pub fn sql_query(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
     let rows: Vec<Value> = all_rows.iter().take(max_rows).cloned().collect();
     let row_count = rows.len();
 
-    HandlerResponse::json(
-        200,
-        json!(SqlQueryResponse {
-            rows,
+    let body = json!(SqlQueryResponse {
+        rows,
+        row_count,
+        truncated,
+    });
+    if input.record_metrics {
+        let resp_bytes = serde_json::to_vec(&body).map(|b| b.len()).unwrap_or(0);
+        record_tool_event(
+            host,
+            "sql",
+            None,
+            &clean_sql,
+            &[],
+            0,
+            0,
             row_count,
-            truncated,
-        }),
-    )
+            resp_bytes,
+            started.elapsed().as_micros(),
+        );
+    }
+    HandlerResponse::json(200, body)
 }
 
 pub fn pending(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
@@ -1156,14 +1259,31 @@ pub fn learn(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
         return err_500("saved lesson could not be reloaded");
     };
 
-    HandlerResponse::json(
-        200,
-        json!(LearnResponse {
-            lesson: row_to_lesson(row),
-            consumed_events,
-            superseded_lessons,
-        }),
-    )
+    let lesson = row_to_lesson(row);
+    let body = json!(LearnResponse {
+        lesson: lesson.clone(),
+        consumed_events,
+        superseded_lessons,
+    });
+    let resp_bytes = serde_json::to_vec(&body).map(|b| b.len()).unwrap_or(0);
+    record_tool_event(
+        host,
+        "learn",
+        if lesson.repo_id.is_empty() {
+            None
+        } else {
+            Some(lesson.repo_id.as_str())
+        },
+        &lesson.title,
+        &lesson.paths,
+        1,
+        0,
+        consumed_events,
+        resp_bytes,
+        0,
+    );
+
+    HandlerResponse::json(200, body)
 }
 
 pub fn codify(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
@@ -1217,7 +1337,28 @@ pub fn codify(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
     let Some(row) = rows_from(&fetched).first() else {
         return err_404("lesson not found after update");
     };
-    HandlerResponse::json(200, json!(CodifyResponse { lesson: row_to_lesson(row) }))
+    let lesson = row_to_lesson(row);
+    let body = json!(CodifyResponse {
+        lesson: lesson.clone()
+    });
+    let resp_bytes = serde_json::to_vec(&body).map(|b| b.len()).unwrap_or(0);
+    record_tool_event(
+        host,
+        "codify",
+        if lesson.repo_id.is_empty() {
+            None
+        } else {
+            Some(lesson.repo_id.as_str())
+        },
+        &lesson.title,
+        &lesson.paths,
+        1,
+        0,
+        0,
+        resp_bytes,
+        0,
+    );
+    HandlerResponse::json(200, body)
 }
 
 pub fn supersede(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
@@ -1294,13 +1435,24 @@ pub fn feedback(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
         }
     }
 
-    HandlerResponse::json(
-        200,
-        json!(FeedbackResponse {
-            lesson_updated,
-            events_dismissed,
-        }),
-    )
+    let body = json!(FeedbackResponse {
+        lesson_updated,
+        events_dismissed,
+    });
+    let resp_bytes = serde_json::to_vec(&body).map(|b| b.len()).unwrap_or(0);
+    record_tool_event(
+        host,
+        "feedback",
+        None,
+        &input.vote,
+        &[],
+        usize::from(lesson_updated),
+        0,
+        events_dismissed,
+        resp_bytes,
+        0,
+    );
+    HandlerResponse::json(200, body)
 }
 
 pub fn status(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
@@ -1368,4 +1520,338 @@ pub fn status(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
             codification_ratio,
         }),
     )
+}
+
+pub fn metrics(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
+    let mut input: MetricsRequest = match parse_body(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    input.repo = normalize_and_register_repo(input.repo.as_deref(), host);
+    let repo = input.repo.as_deref().filter(|s| !s.is_empty());
+    let now_ms = host.now_ms() as i64;
+    let min_ts = if input.days > 0 {
+        now_ms.saturating_sub((input.days as i64) * 86_400_000)
+    } else {
+        0
+    };
+
+    // 1. Telemetry from `tool_events`
+    let tev_res = match repo {
+        Some(r) => host.sql_query(
+            "SELECT tool, repo_id, query, paths, l0_hits, l1_hits, l2_hits,
+                    response_bytes, latency_us, created_at
+             FROM tool_events
+             WHERE created_at >= $1 AND (repo_id = $2 OR repo_id = '')
+             ORDER BY created_at DESC
+             LIMIT 2000",
+            &[json!(min_ts), Value::String(r.to_string())],
+        ),
+        None => host.sql_query(
+            "SELECT tool, repo_id, query, paths, l0_hits, l1_hits, l2_hits,
+                    response_bytes, latency_us, created_at
+             FROM tool_events
+             WHERE created_at >= $1
+             ORDER BY created_at DESC
+             LIMIT 2000",
+            &[json!(min_ts)],
+        ),
+    };
+    let tev_rows = tev_res.ok();
+    let tev_slice = tev_rows.as_ref().map(rows_from).unwrap_or(&[]);
+
+    let mut tool_map: BTreeMap<String, i64> = BTreeMap::new();
+    let mut recall_calls = 0i64;
+    let mut recall_l0_hits = 0i64;
+    let mut recall_any_hits = 0i64;
+    let mut recall_latencies_us: Vec<i64> = Vec::new();
+    let mut recall_bytes_sum = 0i64;
+    let mut recent_zero_hit_recalls: Vec<MissedRecallEntry> = Vec::new();
+
+    for row in tev_slice {
+        let tool = col_str(row, "tool");
+        *tool_map.entry(tool.clone()).or_default() += 1;
+        if tool == "recall" {
+            recall_calls += 1;
+            let l0 = col_i64(row, "l0_hits");
+            let l1 = col_i64(row, "l1_hits");
+            if l0 > 0 {
+                recall_l0_hits += 1;
+            }
+            if l0 > 0 || l1 > 0 {
+                recall_any_hits += 1;
+            } else if recent_zero_hit_recalls.len() < 10 {
+                recent_zero_hit_recalls.push(MissedRecallEntry {
+                    repo_id: col_str(row, "repo_id"),
+                    query: col_str(row, "query"),
+                    paths: col_str_vec(row, "paths"),
+                    created_at: col_i64(row, "created_at"),
+                });
+            }
+            recall_latencies_us.push(col_i64(row, "latency_us"));
+            recall_bytes_sum += col_i64(row, "response_bytes");
+        }
+    }
+
+    let tool_calls_total: i64 = tool_map.values().sum();
+    let mut tool_counts: Vec<ToolCountEntry> = tool_map
+        .into_iter()
+        .map(|(tool, calls)| ToolCountEntry { tool, calls })
+        .collect();
+    tool_counts.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.tool.cmp(&b.tool)));
+
+    let recall_l0_hit_rate = if recall_calls > 0 {
+        recall_l0_hits as f64 / recall_calls as f64
+    } else {
+        0.0
+    };
+    let recall_any_hit_rate = if recall_calls > 0 {
+        recall_any_hits as f64 / recall_calls as f64
+    } else {
+        0.0
+    };
+    let (recall_p50_ms, recall_p95_ms) = latency_percentiles_ms(&mut recall_latencies_us);
+    let recall_avg_bytes = if recall_calls > 0 {
+        recall_bytes_sum / recall_calls
+    } else {
+        0
+    };
+    let recall_avg_est_tokens = recall_avg_bytes / 4;
+
+    // 2. Lessons utilization & codification
+    let lessons_res = match repo {
+        Some(r) => host.sql_query(
+            "SELECT id, scope, repo_id, kind, authority, title, body, paths, durable_ref,
+                    status, superseded_by, codified_kind, codified_path, codified_commit,
+                    helpful_count, harmful_count, created_at, updated_at,
+                    recall_count, last_recalled_at
+             FROM lessons
+             WHERE repo_id = $1 OR scope = 'global'",
+            &[Value::String(r.to_string())],
+        ),
+        None => host.sql_query(
+            "SELECT id, scope, repo_id, kind, authority, title, body, paths, durable_ref,
+                    status, superseded_by, codified_kind, codified_path, codified_commit,
+                    helpful_count, harmful_count, created_at, updated_at,
+                    recall_count, last_recalled_at
+             FROM lessons",
+            &[],
+        ),
+    };
+    let lessons_val = lessons_res.ok();
+    let all_lessons: Vec<LessonView> = lessons_val
+        .as_ref()
+        .map(rows_from)
+        .unwrap_or(&[])
+        .iter()
+        .map(row_to_lesson)
+        .collect();
+
+    let live_lessons: Vec<&LessonView> = all_lessons
+        .iter()
+        .filter(|l| l.status == "active" || l.status == "codified")
+        .collect();
+    let lessons_total = all_lessons.len() as i64;
+    let lessons_active = live_lessons.iter().filter(|l| l.status == "active").count() as i64;
+    let lessons_codified = live_lessons.iter().filter(|l| l.status == "codified").count() as i64;
+    let lessons_recalled_once_plus = live_lessons.iter().filter(|l| l.recall_count > 0).count() as i64;
+    let live_count = live_lessons.len() as i64;
+    let lesson_utilization_ratio = if live_count > 0 {
+        lessons_recalled_once_plus as f64 / live_count as f64
+    } else {
+        0.0
+    };
+    let codification_ratio = if live_count > 0 {
+        lessons_codified as f64 / live_count as f64
+    } else {
+        0.0
+    };
+    let total_lesson_recalls: i64 = all_lessons.iter().map(|l| l.recall_count).sum();
+    let total_helpful_votes: i64 = all_lessons.iter().map(|l| l.helpful_count).sum();
+    let total_harmful_votes: i64 = all_lessons.iter().map(|l| l.harmful_count).sum();
+
+    // 3. Weekly human steer trend + repeat-mistake detector from `raw_events`
+    let ev_res = match repo {
+        Some(r) => host.sql_query(
+            "SELECT id, repo_id, source_kind, authority, signal_kind, title, body,
+                    branch, durable_ref, paths, status, occurred_at
+             FROM raw_events
+             WHERE repo_id = $1 AND occurred_at >= $2
+             ORDER BY occurred_at DESC
+             LIMIT 2000",
+            &[Value::String(r.to_string()), json!(min_ts)],
+        ),
+        None => host.sql_query(
+            "SELECT id, repo_id, source_kind, authority, signal_kind, title, body,
+                    branch, durable_ref, paths, status, occurred_at
+             FROM raw_events
+             WHERE occurred_at >= $1
+             ORDER BY occurred_at DESC
+             LIMIT 2000",
+            &[json!(min_ts)],
+        ),
+    };
+    let ev_val = ev_res.ok();
+    let raw_events: Vec<RawEventView> = ev_val
+        .as_ref()
+        .map(rows_from)
+        .unwrap_or(&[])
+        .iter()
+        .map(row_to_raw_event)
+        .collect();
+
+    #[derive(Default)]
+    struct WeekAgg {
+        steers: i64,
+        messages: i64,
+        pr_reviews: i64,
+        git_commits: i64,
+    }
+    let mut by_week: BTreeMap<String, WeekAgg> = BTreeMap::new();
+    for ev in &raw_events {
+        if ev.occurred_at <= 0 || ev.status == "dismissed" {
+            continue;
+        }
+        let week = week_start_iso(ev.occurred_at);
+        let entry = by_week.entry(week).or_default();
+        match ev.source_kind.as_str() {
+            "session_steer" => entry.steers += 1,
+            "session_message" => entry.messages += 1,
+            "pr_review" => entry.pr_reviews += 1,
+            "git_commit" => entry.git_commits += 1,
+            _ => {}
+        }
+    }
+    let weekly_steer_trend: Vec<WeeklySteerBucket> = by_week
+        .into_iter()
+        .map(|(week_start, agg)| {
+            let sess_total = agg.steers + agg.messages;
+            let steer_ratio = if sess_total > 0 {
+                agg.steers as f64 / sess_total as f64
+            } else {
+                0.0
+            };
+            WeeklySteerBucket {
+                week_start,
+                session_steers: agg.steers,
+                session_messages: agg.messages,
+                steer_ratio,
+                pr_reviews: agg.pr_reviews,
+                git_commits: agg.git_commits,
+            }
+        })
+        .collect();
+
+    // Repeat-mistake detector: steers or PR reviews occurring *after* an existing L0 lesson
+    // was created and overlapping that lesson's path patterns.
+    let mut repeat_mistakes: Vec<RepeatMistakeEntry> = Vec::new();
+    let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
+    for ev in &raw_events {
+        if ev.status == "dismissed"
+            || (ev.source_kind != "session_steer" && ev.source_kind != "pr_review")
+            || ev.paths.is_empty()
+        {
+            continue;
+        }
+        for lesson in &live_lessons {
+            if lesson.paths.is_empty() || ev.occurred_at <= lesson.created_at {
+                continue;
+            }
+            if lesson.scope != "global" && lesson.repo_id != ev.repo_id {
+                continue;
+            }
+            let overlapping: Vec<String> = ev
+                .paths
+                .iter()
+                .filter(|p| path_match_score(&lesson.paths, std::slice::from_ref(*p)) >= 4.0)
+                .cloned()
+                .collect();
+            if !overlapping.is_empty()
+                && seen_pairs.insert((lesson.id.clone(), ev.id.clone()))
+            {
+                repeat_mistakes.push(RepeatMistakeEntry {
+                    lesson_id: lesson.id.clone(),
+                    lesson_title: lesson.title.clone(),
+                    lesson_status: lesson.status.clone(),
+                    event_id: ev.id.clone(),
+                    event_repo: ev.repo_id.clone(),
+                    event_source: ev.source_kind.clone(),
+                    event_title: ev.title.clone(),
+                    overlapping_paths: overlapping,
+                    event_occurred_at: ev.occurred_at,
+                });
+                if repeat_mistakes.len() >= 25 {
+                    break;
+                }
+            }
+        }
+        if repeat_mistakes.len() >= 25 {
+            break;
+        }
+    }
+
+    HandlerResponse::json(
+        200,
+        json!(MetricsResponse {
+            repo_filter: repo.map(ToString::to_string),
+            days_filter: input.days,
+            tool_calls_total,
+            tool_counts,
+            recall_calls,
+            recall_l0_hit_rate,
+            recall_any_hit_rate,
+            recall_p50_ms,
+            recall_p95_ms,
+            recall_avg_bytes,
+            recall_avg_est_tokens,
+            recent_zero_hit_recalls,
+            lessons_total,
+            lessons_active,
+            lessons_codified,
+            lessons_recalled_once_plus,
+            lesson_utilization_ratio,
+            codification_ratio,
+            total_lesson_recalls,
+            total_helpful_votes,
+            total_harmful_votes,
+            weekly_steer_trend,
+            repeat_mistakes,
+        }),
+    )
+}
+
+fn latency_percentiles_ms(samples_us: &mut [i64]) -> (f64, f64) {
+    if samples_us.is_empty() {
+        return (0.0, 0.0);
+    }
+    samples_us.sort_unstable();
+    let idx = |pct: f64| -> usize {
+        ((pct * (samples_us.len() - 1) as f64).round() as usize).min(samples_us.len() - 1)
+    };
+    let p50 = samples_us[idx(0.50)] as f64 / 1000.0;
+    let p95 = samples_us[idx(0.95)] as f64 / 1000.0;
+    (p50, p95)
+}
+
+/// Maps Unix epoch ms to the Monday (`YYYY-MM-DD`) starting that UTC week.
+fn week_start_iso(epoch_ms: i64) -> String {
+    let days = epoch_ms.div_euclid(86_400_000);
+    // 1970-01-01 was a Thursday (weekday 3 when Monday = 0).
+    let weekday_from_mon = (days + 3).rem_euclid(7);
+    let monday_days = days - weekday_from_mon;
+    civil_from_days(monday_days)
+}
+
+fn civil_from_days(z: i64) -> String {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
 }

@@ -135,6 +135,12 @@ method = "POST"
 auth = "none"
 handler = "handlers/sophie.rs#status"
 
+[[route]]
+path = "/v1/metrics"
+method = "POST"
+auth = "none"
+handler = "handlers/sophie.rs#metrics"
+
 # --- Native MCP Tools (shared handlers, strongly-typed JSON Schema inputs) ---
 
 [[mcp.tool]]
@@ -153,7 +159,7 @@ input = { type = "object", properties = { query = { type = "string", description
 
 [[mcp.tool]]
 name = "sophie_sql"
-description = "Run a strictly read-only SQL query (SELECT, WITH, or EXPLAIN) directly over sophie's rodedb store. Tables: raw_events(id, repo_id, source_kind, authority, signal_kind, title, body, search_text, branch, durable_ref, paths, status, occurred_at, ingested_at), lessons(id, scope, repo_id, kind, authority, title, body, search_text, paths, durable_ref, status, superseded_by, codified_kind, codified_path, codified_commit, helpful_count, harmful_count, created_at, updated_at, recall_count, last_recalled_at), repos(id, root_path, remote_url, updated_at). Supports rodedb FULLTEXT: WHERE search_text MATCH 'terms' and BM25(search_text, 'terms')."
+description = "Run a strictly read-only SQL query (SELECT, WITH, or EXPLAIN) directly over sophie's rodedb store. Tables: raw_events(id, repo_id, source_kind, authority, signal_kind, title, body, search_text, branch, durable_ref, paths, status, occurred_at, ingested_at), lessons(id, scope, repo_id, kind, authority, title, body, search_text, paths, durable_ref, status, superseded_by, codified_kind, codified_path, codified_commit, helpful_count, harmful_count, created_at, updated_at, recall_count, last_recalled_at), repos(id, root_path, remote_url, updated_at), tool_events(id, tool, repo_id, query, paths, l0_hits, l1_hits, latency_ms, response_bytes, created_at). Supports rodedb FULLTEXT: WHERE search_text MATCH 'terms' and BM25(search_text, 'terms')."
 handler = "handlers/sophie.rs#sql_query"
 annotations = { read_only = true }
 input = { type = "object", required = ["sql"], properties = { sql = { type = "string", minLength = 1, description = "Single read-only SQL query (SELECT / WITH / EXPLAIN)" }, max_rows = { type = "integer", minimum = 1, maximum = 500, description = "Maximum rows to return (default 100, cap 500)" } } }
@@ -195,3 +201,10 @@ description = "Show flywheel metrics: harvested events, pending queue, active le
 handler = "handlers/sophie.rs#status"
 annotations = { read_only = true }
 input = { type = "object", properties = { repo = { type = "string", description = "Optional repo ID filter" } } }
+
+[[mcp.tool]]
+name = "sophie_metrics"
+description = "Show live telemetry and longitudinal ROI metrics: tool call counts, recall L0/L1 hit rates, p50/p95 latency, avg est tokens, recent zero-hit recalls, lesson utilization, weekly human steer-ratio trend, and repeat-mistake alerts."
+handler = "handlers/sophie.rs#metrics"
+annotations = { read_only = true }
+input = { type = "object", properties = { repo = { type = "string", description = "Optional repo ID filter" }, days = { type = "integer", minimum = 0, description = "Lookback window in days (0 = all time)" } } }

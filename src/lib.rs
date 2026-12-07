@@ -1,5 +1,6 @@
 pub mod client;
 pub mod doctor;
+pub mod eval;
 pub mod handlers;
 pub mod harvest;
 pub mod init;

@@ -123,6 +123,7 @@ pub async fn fetch_tracked_repo_roots(client: &SophieClient) -> Vec<PathBuf> {
             &SqlQueryRequest {
                 sql: "SELECT root_path FROM repos ORDER BY updated_at DESC".to_string(),
                 max_rows: 500,
+                record_metrics: false,
             },
         )
         .await;

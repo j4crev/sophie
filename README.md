@@ -107,15 +107,17 @@ sophie learn \
 # Mark the lesson hardened once backed by a test, script, CI check, or skill
 sophie codify les_... --kind test --path tests/wal_recovery.rs
 
-# Check flywheel metrics and codification ratio
+# Check flywheel metrics, live telemetry/ROI, and retrieval quality
 sophie status --all
+sophie metrics --all
+sophie eval --all
 ```
 
 ## Connecting to MCP clients
 
 `sophie` exposes all tools natively over Streamable HTTP at `http://127.0.0.1:47291/mcp` (MCP `2026-07-28`) **and** includes a built-in `sophie mcp` stdio bridge for any standard MCP client (Claude Code, Codex, Antigravity, OpenCode, T3 Code, Cursor):
 
-- **Memory & Flywheel tools:** `sophie_recall`, `sophie_search`, `sophie_sql`, `sophie_pending`, `sophie_learn`, `sophie_codify`, `sophie_supersede`, `sophie_feedback`, `sophie_status`
+- **Memory & Flywheel tools:** `sophie_recall`, `sophie_search`, `sophie_sql`, `sophie_pending`, `sophie_learn`, `sophie_codify`, `sophie_supersede`, `sophie_feedback`, `sophie_status`, `sophie_metrics`
 - **Ephemeral CoW Branch tools:** `branch_create`, `branch_call` (single or batched), `branch_diff`, `branch_rm`
 
 **Recommended local setup:**

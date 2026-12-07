@@ -8,15 +8,16 @@ use hyper_util::client::legacy::{Client, connect::HttpConnector};
 use hyper_util::rt::TokioExecutor;
 use serde_json::{Value, json};
 use sophie::client::SophieClient;
+use sophie::eval::{EvalOptions, run_eval};
 use sophie::harvest::sessions::SessionPaths;
 use sophie::server::{ServerOptions, run_server, run_server_with_options};
 use sophie::types::{
     CodifyRequest, CodifyResponse, FeedbackRequest, FeedbackResponse, HarvestBatchRequest,
-    HarvestBatchResponse, LearnRequest, LearnResponse, PendingRequest, PendingResponse,
-    RawEventInput, RecallRequest, RecallResponse, RepoMeta, SearchRequest, SearchResponse,
-    SqlQueryRequest, SqlQueryResponse, StatusRequest, StatusResponse, WatchListResponse,
-    WatchMutateRequest, WatchMutateResponse, WatermarkGetRequest, WatermarkResponse,
-    WatermarkSetRequest, authority,
+    HarvestBatchResponse, LearnRequest, LearnResponse, MetricsRequest, MetricsResponse,
+    PendingRequest, PendingResponse, RawEventInput, RecallRequest, RecallResponse, RepoMeta,
+    SearchRequest, SearchResponse, SqlQueryRequest, SqlQueryResponse, StatusRequest,
+    StatusResponse, WatchListResponse, WatchMutateRequest, WatchMutateResponse,
+    WatermarkGetRequest, WatermarkResponse, WatermarkSetRequest, authority,
 };
 
 fn free_local_addr() -> String {
@@ -280,6 +281,7 @@ async fn end_to_end_flywheel_and_mcp() {
                 include_codified: true,
                 limit: 10,
                 scent_limit: 5,
+                record_metrics: true,
             },
         )
         .await
@@ -310,6 +312,7 @@ async fn end_to_end_flywheel_and_mcp() {
                 paths: vec![],
                 include_dismissed: false,
                 limit: 10,
+                record_metrics: true,
             },
         )
         .await
@@ -325,6 +328,7 @@ async fn end_to_end_flywheel_and_mcp() {
             &SqlQueryRequest {
                 sql: "SELECT id, status FROM raw_events WHERE search_text MATCH 'bluebottle' LIMIT 5".to_string(),
                 max_rows: 10,
+                record_metrics: true,
             },
         )
         .await
@@ -339,6 +343,7 @@ async fn end_to_end_flywheel_and_mcp() {
             &SqlQueryRequest {
                 sql: "DELETE FROM raw_events".to_string(),
                 max_rows: 10,
+                record_metrics: true,
             },
         )
         .await;
@@ -600,6 +605,7 @@ async fn end_to_end_flywheel_and_mcp() {
                 include_codified: true,
                 limit: 10,
                 scent_limit: 0,
+                record_metrics: true,
             },
         )
         .await
@@ -607,6 +613,138 @@ async fn end_to_end_flywheel_and_mcp() {
     assert!(
         !main_after.lessons.iter().any(|l| l.id == branch_lesson_id),
         "branch-only lesson must never leak into main rodedb store"
+    );
+
+    // 9. Verify live telemetry (/v1/metrics), non-polluting eval (record_metrics=false),
+    //    and repeat-mistake detection for a steer occurring AFTER the lesson was created.
+    let metrics_before_eval: MetricsResponse = client
+        .post_json(
+            "/v1/metrics",
+            &MetricsRequest {
+                repo: Some("j4crev/rodedb".to_string()),
+                days: 0,
+            },
+        )
+        .await
+        .expect("metrics before eval");
+    assert!(
+        metrics_before_eval.recall_calls >= 3,
+        "expected >=3 recorded recall calls (HTTP + MCP + post-branch), got {}",
+        metrics_before_eval.recall_calls
+    );
+    assert!(
+        metrics_before_eval.tool_calls_total >= 6,
+        "expected recorded tool_events across recall/search/sql/learn/codify/feedback"
+    );
+    assert!(
+        metrics_before_eval.repeat_mistakes.is_empty(),
+        "earlier pre-lesson steer must not count as a repeat mistake"
+    );
+
+    let eval_report = run_eval(
+        &client,
+        EvalOptions {
+            repo: Some("j4crev/rodedb".to_string()),
+            scale_events: None,
+        },
+    )
+    .await
+    .expect("sophie eval succeeds");
+    assert_eq!(eval_report.l0_path_only.cases, 1);
+    assert_eq!(eval_report.l0_path_only.recall_at_1, 1.0);
+    assert_eq!(eval_report.l0_hybrid.recall_at_1, 1.0);
+    assert_eq!(eval_report.supersession.superseded_tested, 1);
+    assert_eq!(eval_report.supersession.leaked_count, 0);
+    assert_eq!(eval_report.supersession.winner_recalled_count, 1);
+    assert_eq!(
+        eval_report.abstention.unrelated_lessons_returned, 0,
+        "zero-match recall query must cleanly abstain instead of leaking unrelated lessons"
+    );
+    assert_eq!(
+        eval_report.abstention.unrelated_scent_returned, 0,
+        "zero-match recall query must not return unrelated L1 scent events"
+    );
+    assert!(eval_report.l2_search.cases >= 1);
+
+    // Confirm `run_eval` did NOT pollute `tool_events` or `lessons.recall_count`!
+    let metrics_after_eval: MetricsResponse = client
+        .post_json(
+            "/v1/metrics",
+            &MetricsRequest {
+                repo: Some("j4crev/rodedb".to_string()),
+                days: 0,
+            },
+        )
+        .await
+        .expect("metrics after eval");
+    assert_eq!(
+        metrics_before_eval.tool_calls_total, metrics_after_eval.tool_calls_total,
+        "sophie eval must not write tool_events"
+    );
+    assert_eq!(
+        metrics_before_eval.total_lesson_recalls, metrics_after_eval.total_lesson_recalls,
+        "sophie eval must not increment lessons.recall_count"
+    );
+
+    // Harvest a new post-lesson steer touching src/cache.rs and verify repeat-mistake detector flags it.
+    let future_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 60_000;
+    let _: HarvestBatchResponse = client
+        .post_json(
+            "/v1/harvest",
+            &HarvestBatchRequest {
+                repo: None,
+                events: vec![RawEventInput {
+                    id: "t3_repeat_mistake_1".to_string(),
+                    repo_id: "j4crev/rodedb".to_string(),
+                    source_kind: "session_steer".to_string(),
+                    authority: authority::SESSION_STEER,
+                    signal_kind: "correction".to_string(),
+                    title: "Session steer: stop adding unsafe block in src/cache.rs".to_string(),
+                    body: "Please remove unsafe from cache.rs again.".to_string(),
+                    branch: "main".to_string(),
+                    durable_ref: String::new(),
+                    paths: vec!["src/cache.rs".to_string()],
+                    occurred_at: future_ts,
+                    initial_status: None,
+                }],
+                watermarks: vec![],
+            },
+        )
+        .await
+        .expect("harvest post-lesson steer");
+
+    let metrics_repeat: MetricsResponse = client
+        .post_json(
+            "/v1/metrics",
+            &MetricsRequest {
+                repo: Some("j4crev/rodedb".to_string()),
+                days: 0,
+            },
+        )
+        .await
+        .expect("metrics with repeat mistake");
+    assert_eq!(
+        metrics_repeat.repeat_mistakes.len(),
+        1,
+        "expected repeat-mistake detector to flag post-lesson steer on overlapping path"
+    );
+    assert_eq!(
+        metrics_repeat.repeat_mistakes[0].lesson_id,
+        winning_lesson.lesson.id
+    );
+    assert_eq!(
+        metrics_repeat.repeat_mistakes[0].event_id,
+        "t3_repeat_mistake_1"
+    );
+
+    // Also verify `sophie_metrics` is advertised on /mcp.
+    assert!(
+        tools.iter().any(|t| t["name"] == "sophie_metrics"),
+        "sophie_metrics tool must be advertised on /mcp"
     );
 
     server_handle.abort();
@@ -701,6 +839,7 @@ async fn background_harvester_discovers_watch_dir_and_noop_is_idle_safe() {
             &SqlQueryRequest {
                 sql: "SELECT id, root_path, remote_url, updated_at FROM repos LIMIT 1".to_string(),
                 max_rows: 5,
+                record_metrics: false,
             },
         )
         .await
@@ -737,6 +876,7 @@ async fn background_harvester_discovers_watch_dir_and_noop_is_idle_safe() {
             &SqlQueryRequest {
                 sql: "SELECT updated_at FROM repos LIMIT 1".to_string(),
                 max_rows: 5,
+                record_metrics: false,
             },
         )
         .await
@@ -745,6 +885,24 @@ async fn background_harvester_discovers_watch_dir_and_noop_is_idle_safe() {
     assert_eq!(
         updated_before, updated_after,
         "no-op harvest must not write to repos table while idle"
+    );
+
+    // Background harvest sweeps and record_metrics=false SQL queries must write zero tool_events.
+    let te_count: SqlQueryResponse = client
+        .post_json(
+            "/v1/sql",
+            &SqlQueryRequest {
+                sql: "SELECT COUNT(*) AS n FROM tool_events".to_string(),
+                max_rows: 5,
+                record_metrics: false,
+            },
+        )
+        .await
+        .expect("query tool_events count");
+    assert_eq!(
+        te_count.rows[0]["n"].as_i64().unwrap_or(-1),
+        0,
+        "background harvest sweeps and internal SQL queries must not write tool_events"
     );
 
     // Verify /health version matches crate version.
@@ -817,6 +975,7 @@ async fn background_harvester_discovers_watch_dir_and_noop_is_idle_safe() {
                 include_codified: true,
                 limit: 5,
                 scent_limit: 0,
+                record_metrics: true,
             },
         )
         .await
@@ -828,6 +987,7 @@ async fn background_harvester_discovers_watch_dir_and_noop_is_idle_safe() {
             &SqlQueryRequest {
                 sql: "SELECT id FROM repos ORDER BY id ASC".to_string(),
                 max_rows: 10,
+                record_metrics: false,
             },
         )
         .await

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
 use sophie::client::SophieClient;
 use sophie::doctor;
+use sophie::eval::{self, EvalOptions};
 use sophie::harvest::sessions::SessionPaths;
 use sophie::harvest::{
     HarvestOptions, discover_git_repos, fetch_tracked_repo_roots, fetch_watched_dirs, harvest_repo,
@@ -15,10 +16,10 @@ use sophie::server::{
 use sophie::service;
 use sophie::types::{
     CodifyRequest, CodifyResponse, FeedbackRequest, FeedbackResponse, LearnRequest, LearnResponse,
-    PendingRequest, PendingResponse, RecallRequest, RecallResponse, RegisterRepoResponse, RepoMeta,
-    SearchRequest, SearchResponse, SqlQueryRequest, SqlQueryResponse, StatusRequest,
-    StatusResponse, SupersedeRequest, SupersedeResponse, WatchListResponse, WatchMutateRequest,
-    WatchMutateResponse, authority,
+    MetricsRequest, MetricsResponse, PendingRequest, PendingResponse, RecallRequest,
+    RecallResponse, RegisterRepoResponse, RepoMeta, SearchRequest, SearchResponse, SqlQueryRequest,
+    SqlQueryResponse, StatusRequest, StatusResponse, SupersedeRequest, SupersedeResponse,
+    WatchListResponse, WatchMutateRequest, WatchMutateResponse, authority,
 };
 use sophie::upgrade::{self, UpgradeOptions};
 
@@ -415,6 +416,38 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Show live telemetry, recall hit rates, latency/token cost, weekly steer trend, and repeat-mistake alerts.
+    Metrics {
+        /// Repository path or canonical repo ID.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Show telemetry across all repositories.
+        #[arg(long)]
+        all: bool,
+        /// Lookback window in days (0 = all time).
+        #[arg(long, default_value_t = 30)]
+        days: u64,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Run deterministic retrieval quality (L0 path/BM25/hybrid, supersession, abstention, L2 search) and optional synthetic scale benchmarks.
+    Eval {
+        /// Repository path or canonical repo ID.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Evaluate across all repositories.
+        #[arg(long)]
+        all: bool,
+        /// Optional isolated synthetic scale test with N generated raw_events (never touches live data).
+        #[arg(long)]
+        scale: Option<usize>,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
@@ -752,6 +785,7 @@ async fn run(
                         include_codified: !no_codified,
                         limit,
                         scent_limit,
+                        record_metrics: true,
                     },
                 )
                 .await?;
@@ -788,6 +822,7 @@ async fn run(
                         paths,
                         include_dismissed,
                         limit,
+                        record_metrics: true,
                     },
                 )
                 .await?;
@@ -805,7 +840,14 @@ async fn run(
         } => {
             let client = SophieClient::new(url, data_dir, autostart);
             let resp: SqlQueryResponse = client
-                .post_json("/v1/sql", &SqlQueryRequest { sql, max_rows })
+                .post_json(
+                    "/v1/sql",
+                    &SqlQueryRequest {
+                        sql,
+                        max_rows,
+                        record_metrics: true,
+                    },
+                )
                 .await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&resp).unwrap());
@@ -1023,6 +1065,61 @@ async fn run(
                     "  Codification rate: {:.0}%",
                     resp.codification_ratio * 100.0
                 );
+            }
+            Ok(())
+        }
+        Commands::Metrics {
+            repo,
+            all,
+            days,
+            json,
+        } => {
+            let client = SophieClient::new(url, data_dir, autostart);
+            let repo_id = if all {
+                None
+            } else {
+                repo.as_deref().and_then(|r| resolve_repo_arg(Some(r)))
+            };
+            let resp: MetricsResponse = client
+                .post_json(
+                    "/v1/metrics",
+                    &MetricsRequest {
+                        repo: repo_id,
+                        days,
+                    },
+                )
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            } else {
+                print_metrics(&resp, client.base_url());
+            }
+            Ok(())
+        }
+        Commands::Eval {
+            repo,
+            all,
+            scale,
+            json,
+        } => {
+            let client = SophieClient::new(url, data_dir, autostart);
+            let repo_id = if all {
+                None
+            } else {
+                repo.as_deref().and_then(|r| resolve_repo_arg(Some(r)))
+            };
+            let report = eval::run_eval(
+                &client,
+                EvalOptions {
+                    repo: repo_id,
+                    scale_events: scale,
+                },
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                eval::print_eval(&report);
             }
             Ok(())
         }
@@ -1382,5 +1479,131 @@ fn print_pending(resp: &PendingResponse) {
             println!("  > {line}");
         }
         println!();
+    }
+}
+
+fn print_metrics(m: &MetricsResponse, base_url: &str) {
+    let scope_label = m.repo_filter.as_deref().unwrap_or("all repos");
+    let window_label = if m.days_filter == 0 {
+        "all time".to_string()
+    } else {
+        format!("last {}d", m.days_filter)
+    };
+    println!("sophie metrics ({scope_label} | {window_label}) @ {base_url}");
+
+    println!("\nTool Telemetry:");
+    if m.tool_calls_total == 0 {
+        println!("  No recorded tool calls in this window yet.");
+    } else {
+        let breakdown = m
+            .tool_counts
+            .iter()
+            .map(|c| format!("{}={}", c.tool, c.calls))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("  Total calls:       {} ({breakdown})", m.tool_calls_total);
+    }
+
+    if m.recall_calls > 0 {
+        println!("\nRecall Performance ({} calls):", m.recall_calls);
+        println!(
+            "  Hit rate:          {:.1}% L0 | {:.1}% L0+L1",
+            m.recall_l0_hit_rate * 100.0,
+            m.recall_any_hit_rate * 100.0
+        );
+        println!(
+            "  Latency:           p50 {:.2}ms | p95 {:.2}ms",
+            m.recall_p50_ms, m.recall_p95_ms
+        );
+        println!(
+            "  Context cost:      avg {} bytes (~{} est tokens/recall)",
+            m.recall_avg_bytes, m.recall_avg_est_tokens
+        );
+        if !m.recent_zero_hit_recalls.is_empty() {
+            println!("  Recent zero-hit recalls:");
+            for miss in m.recent_zero_hit_recalls.iter().take(5) {
+                let repo = if miss.repo_id.is_empty() {
+                    "*"
+                } else {
+                    miss.repo_id.as_str()
+                };
+                let query = if miss.query.is_empty() {
+                    "(no query)"
+                } else {
+                    miss.query.as_str()
+                };
+                let paths = if miss.paths.is_empty() {
+                    String::new()
+                } else {
+                    format!(" paths=[{}]", miss.paths.join(", "))
+                };
+                println!("    - [{repo}] {query}{paths}");
+            }
+        }
+    }
+
+    println!("\nLesson Utilization & Flywheel:");
+    println!(
+        "  Lessons:           {} active, {} codified ({:.0}% codification rate)",
+        m.lessons_active,
+        m.lessons_codified,
+        m.codification_ratio * 100.0
+    );
+    let live_lessons = m.lessons_active + m.lessons_codified;
+    println!(
+        "  Utilization:       {}/{} recalled >=1x ({:.0}%) | {} total recalls",
+        m.lessons_recalled_once_plus,
+        live_lessons,
+        m.lesson_utilization_ratio * 100.0,
+        m.total_lesson_recalls
+    );
+    println!(
+        "  Feedback votes:    +{} helpful | -{} harmful",
+        m.total_helpful_votes, m.total_harmful_votes
+    );
+
+    if !m.weekly_steer_trend.is_empty() {
+        println!("\nWeekly Signal & Human Steer-Ratio Trend:");
+        println!(
+            "  {:12} {:>7} {:>8} {:>11} {:>7} {:>7}",
+            "Week", "Steers", "Msgs", "Steer%", "PRRev", "Commits"
+        );
+        for b in &m.weekly_steer_trend {
+            let steer_pct = if b.session_steers + b.session_messages > 0 {
+                format!("{:5.1}%", b.steer_ratio * 100.0)
+            } else {
+                "   -  ".to_string()
+            };
+            println!(
+                "  {:12} {:>7} {:>8} {:>11} {:>7} {:>7}",
+                b.week_start,
+                b.session_steers,
+                b.session_messages,
+                steer_pct,
+                b.pr_reviews,
+                b.git_commits
+            );
+        }
+    }
+
+    println!("\nRepeat-Mistake Detector (post-lesson steers/PR reviews on overlapping paths):");
+    if m.repeat_mistakes.is_empty() {
+        println!("  [ok] No post-lesson repeat-mistake signals detected.");
+    } else {
+        println!(
+            "  [!!] {} potential repeat-mistake signal(s) found:",
+            m.repeat_mistakes.len()
+        );
+        for rm in m.repeat_mistakes.iter().take(10) {
+            println!(
+                "  - lesson [{}] ({}) \"{}\"",
+                rm.lesson_id, rm.lesson_status, rm.lesson_title
+            );
+            println!(
+                "    later {} [{}] in {}: \"{}\"",
+                rm.event_source, rm.event_id, rm.event_repo, rm.event_title
+            );
+            println!("    overlap: {}", rm.overlapping_paths.join(", "));
+        }
     }
 }

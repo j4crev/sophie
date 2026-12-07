@@ -387,6 +387,8 @@ pub struct RecallRequest {
     pub limit: usize,
     #[serde(default = "default_scent_limit")]
     pub scent_limit: usize,
+    #[serde(default = "default_true")]
+    pub record_metrics: bool,
 }
 
 impl Default for RecallRequest {
@@ -399,6 +401,7 @@ impl Default for RecallRequest {
             include_codified: true,
             limit: default_recall_limit(),
             scent_limit: default_scent_limit(),
+            record_metrics: true,
         }
     }
 }
@@ -496,6 +499,9 @@ pub struct SearchRequest {
     pub include_dismissed: bool,
     #[serde(default = "default_search_limit")]
     pub limit: usize,
+    /// Record telemetry in `tool_events` (set false during `sophie eval` benchmarks).
+    #[serde(default = "default_true")]
+    pub record_metrics: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -509,6 +515,8 @@ pub struct SqlQueryRequest {
     pub sql: String,
     #[serde(default = "default_sql_max_rows")]
     pub max_rows: usize,
+    #[serde(default = "default_true")]
+    pub record_metrics: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -667,6 +675,79 @@ pub struct WatchMutateRequest {
 pub struct WatchMutateResponse {
     pub path: String,
     pub changed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetricsRequest {
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// Lookback window in days for telemetry and steer trends (0 = all time).
+    #[serde(default)]
+    pub days: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCountEntry {
+    pub tool: String,
+    pub calls: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MissedRecallEntry {
+    pub repo_id: String,
+    pub query: String,
+    pub paths: Vec<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WeeklySteerBucket {
+    pub week_start: String,
+    pub session_steers: i64,
+    pub session_messages: i64,
+    pub steer_ratio: f64,
+    pub pr_reviews: i64,
+    pub git_commits: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepeatMistakeEntry {
+    pub lesson_id: String,
+    pub lesson_title: String,
+    pub lesson_status: String,
+    pub event_id: String,
+    pub event_repo: String,
+    pub event_source: String,
+    pub event_title: String,
+    pub overlapping_paths: Vec<String>,
+    pub event_occurred_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetricsResponse {
+    pub repo_filter: Option<String>,
+    pub days_filter: u64,
+    pub tool_calls_total: i64,
+    pub tool_counts: Vec<ToolCountEntry>,
+    pub recall_calls: i64,
+    pub recall_l0_hit_rate: f64,
+    pub recall_any_hit_rate: f64,
+    pub recall_p50_ms: f64,
+    pub recall_p95_ms: f64,
+    pub recall_avg_bytes: i64,
+    pub recall_avg_est_tokens: i64,
+    pub recent_zero_hit_recalls: Vec<MissedRecallEntry>,
+    pub lessons_total: i64,
+    pub lessons_active: i64,
+    pub lessons_codified: i64,
+    pub lessons_recalled_once_plus: i64,
+    pub lesson_utilization_ratio: f64,
+    pub codification_ratio: f64,
+    pub total_lesson_recalls: i64,
+    pub total_helpful_votes: i64,
+    pub total_harmful_votes: i64,
+    pub weekly_steer_trend: Vec<WeeklySteerBucket>,
+    pub repeat_mistakes: Vec<RepeatMistakeEntry>,
 }
 
 #[cfg(test)]
