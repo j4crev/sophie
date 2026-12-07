@@ -21,6 +21,7 @@ Run `sophie --help` or `sophie <command> --help` for built-in usage output.
 - **Harvesting & Triage**
   - [`sophie harvest`](#sophie-harvest)
   - [`sophie pending`](#sophie-pending)
+  - [`sophie retro`](#sophie-retro)
 - **Querying Memory (L0 → L1 → L2)**
   - [`sophie recall`](#sophie-recall)
   - [`sophie search`](#sophie-search)
@@ -39,7 +40,7 @@ Run `sophie --help` or `sophie <command> --help` for built-in usage output.
 
 ## Conventions & Environment Variables
 
-- **Auto-starting local server:** Every client command (`harvest`, `watch`, `recall`, `search`, `sql`, `pending`, `learn`, `codify`, `supersede`, `feedback`, `status`, `metrics`, `eval`, and `mcp`) pings `<url>/health`. If `--url` points to `127.0.0.1` or `localhost` and `sophie serve` isn't running, `sophie` spawns it detached in the background automatically unless `--no-autostart` is passed. Remote `--url` targets are never auto-started (`sophie doctor` is strictly read-only and never auto-starts).
+- **Auto-starting local server:** Every client command (`harvest`, `watch`, `recall`, `search`, `sql`, `pending`, `retro`, `learn`, `codify`, `supersede`, `feedback`, `status`, `metrics`, `eval`, and `mcp`) pings `<url>/health`. If `--url` points to `127.0.0.1` or `localhost` and `sophie serve` isn't running, `sophie` spawns it detached in the background automatically unless `--no-autostart` is passed. Remote `--url` targets are never auto-started (`sophie doctor` is strictly read-only and never auto-starts).
 - **Repository resolution (`--repo`):** When omitted, most commands detect the git repository from the current working directory and derive its canonical slug (`owner/repo` from `origin`, or `local/<dirname>` if no remote exists). Passing a local git path resolves its slug and auto-registers the repo for background harvesting; passing a slug like `owner/repo` directly queries that repo from anywhere.
 - **Path matching (`--path` / `-p`):** Repeatable. Supports exact repo-relative paths (`src/wal.rs`), directory prefixes (`src/wal`), and globs (`src/wal*.rs`, `consensus/src/**`, `.github/workflows/*.yml`).
 - **Authority tiers (`--authority`):** Lower numbers win on conflict: `0` = `manual`, `1` = `pr` (PR descriptions & human review comments), `2` = `git_commit`, `3` = `session` (local coding-agent session steers/messages).
@@ -52,6 +53,9 @@ Run `sophie --help` or `sophie <command> --help` for built-in usage output.
 | `SOPHIE_URL` | `http://127.0.0.1:47291` | Default server base URL (`--url`). Set this to point a laptop CLI at a remote/shared `sophie serve` host. |
 | `SOPHIE_DATA_DIR` | `$XDG_DATA_HOME/sophie` or `~/.local/share/sophie` | Directory for the global `rodedb` database (`--data-dir`). |
 | `SOPHIE_HARVEST_INTERVAL_SECS` | `900` | Background auto-harvest sweep interval in seconds for `sophie serve` (`0` disables). |
+| `SOPHIE_PENDING_TTL_SESSION_DAYS` | `14` | Auto-archive Authority-3 `session_steer` pending signals into L2 after this many days (`0` disables). |
+| `SOPHIE_PENDING_TTL_COMMIT_DAYS` | `30` | Auto-archive Authority-2 `git_commit` pending signals (excluding `revert`) into L2 after this many days (`0` disables). |
+| `SOPHIE_PENDING_TTL_PR_DAYS` | `0` | Auto-archive Authority-1 PR pending signals into L2 after this many days (`0` disables; PRs never decay by default). |
 | `SOPHIE_WATCH_DIRS` | *(unset)* | Comma-separated repo or parent workspace directories to scan for git repos during background sweeps or `sophie harvest --all`. |
 | `SOPHIE_INSTALL_DIR` | current binary dir / `~/.local/bin` | Destination directory used by `install.sh` and `sophie upgrade`. |
 | `CLAUDE_PROJECTS_DIR` | `~/.claude/projects` | Override directory for Claude Code JSONL transcripts (auto-detected if present). |
@@ -79,17 +83,17 @@ Accepted before or after any subcommand.
 
 ## `sophie init`
 
-One-command, idempotent local setup. Safe to run multiple times: if you install a new coding agent later, re-running `sophie init` registers only the newly detected harness and leaves every already-configured harness, service unit, and instruction file untouched.
+One-command, idempotent local setup. Safe to run multiple times: if you install a new coding agent later, re-running `sophie init` registers only the newly detected harness, installs the `/sophie-retro` skill where missing, and leaves every already-configured harness, service unit, skill, and instruction file untouched.
 
 ```sh
 # Preview what init will configure without modifying anything
 sophie init --dry-run
 
-# Install user service, register MCP in detected harnesses, and watch ~/code
+# Install user service, register MCP, install /sophie-retro skill, and watch ~/code
 sophie init --watch ~/code
 
-# Register MCP only (skip user service and global instruction snippets)
-sophie init --no-service --no-instructions
+# Register MCP only (skip user service, global instructions, and /sophie-retro skill)
+sophie init --no-service --no-instructions --no-skills
 ```
 
 | Flag | Type | Default | Description |
@@ -99,6 +103,7 @@ sophie init --no-service --no-instructions
 | `--no-service` | bool | `false` | Skip installing/starting the persistent user service. |
 | `--no-mcp` | bool | `false` | Skip registering `sophie`'s `/mcp` endpoint in detected harness configs. |
 | `--no-instructions` | bool | `false` | Skip appending global agent instruction snippets (`CLAUDE.md` / `AGENTS.md` / `GEMINI.md`). |
+| `--no-skills` | bool | `false` | Skip installing the `/sophie-retro` skill (`SKILL.md`) into detected harnesses (`~/.claude/skills/`, `~/.codex/skills/`, `~/.config/opencode/skills/`, `~/.gemini/config/skills/`, `~/.cursor/skills/`). |
 | `--dry-run` | bool | `false` | Preview all actions without modifying any files or services. |
 | `--json` | bool | `false` | Print machine-readable JSON report. |
 
@@ -137,7 +142,7 @@ All subcommands accept `--json`.
 
 ## `sophie doctor`
 
-Read-only diagnostic check covering server reachability and version, user service state, MCP registration status across all 6 supported harnesses, auto-detected local session stores and watermark counts, `gh` CLI auth status, watched directories, store disk size, and flywheel stats.
+Read-only diagnostic check covering server reachability and version, user service state, MCP registration status across all 6 supported harnesses, `/sophie-retro` skill installation, auto-detected local session stores and watermark counts, `gh` CLI auth status, watched directories, store disk size, and flywheel stats.
 
 ```sh
 sophie doctor
@@ -173,10 +178,10 @@ sophie upgrade --from-source      # build & install via `cargo install --git`
 
 Runs the embedded `bebox` HTTP + native Streamable HTTP `/mcp` server over the global `rodedb` store, with built-in periodic background harvesting.
 
-**Why use it:** Run persistently via `systemd --user` or `launchd` so MCP clients always find `sophie` running with warm caches and fresh history. Every `--harvest-interval` seconds (default 15 minutes), `sophie serve` automatically discovers git repositories from previously tracked `repos`, installed coding-agent workspaces (Claude Code, Codex, Antigravity, OpenCode, T3 Code), and any `--watch` directories, harvesting only new signals since saved watermarks (zero DB writes when idle).
+**Why use it:** Run persistently via `systemd --user` or `launchd` so MCP clients always find `sophie` running with warm caches and fresh history. Every `--harvest-interval` seconds (default 15 minutes), `sophie serve` automatically discovers git repositories from previously tracked `repos`, installed coding-agent workspaces (Claude Code, Codex, Antigravity, OpenCode, Cursor, T3 Code), and any `--watch` directories, harvesting only new signals since saved watermarks and losslessly archiving stale pending A3/A2 signals into L2 (zero DB writes when idle).
 
 ```sh
-# Default local daemon (auto-harvests every 15m)
+# Default local daemon (auto-harvests every 15m + decays stale A3/A2 pending signals)
 sophie serve
 
 # Also watch a workspace directory for new git repos
@@ -191,6 +196,9 @@ sophie serve --listen 127.0.0.1:48000 --data-dir /srv/sophie --harvest-interval 
 | `--listen <ADDR>` | string | `127.0.0.1:47291` | TCP `host:port` to bind for HTTP (`/v1/*`, `/health`) and native `/mcp`. |
 | `--harvest-interval <SECS>` | integer | `900` (`SOPHIE_HARVEST_INTERVAL_SECS`) | Background harvest sweep interval in seconds. Set to `0` to disable automatic background harvesting. |
 | `--watch <PATH>` | path | *(none)* (`SOPHIE_WATCH_DIRS`) | Repeatable repo path or parent workspace directory to scan (1 level deep) for git repos. |
+| `--pending-ttl-session-days <N>` | integer | `14` (`SOPHIE_PENDING_TTL_SESSION_DAYS`) | Auto-archive Authority-3 `session_steer` pending events older than `N` days into L2 during background sweeps (`0` disables). |
+| `--pending-ttl-commit-days <N>` | integer | `30` (`SOPHIE_PENDING_TTL_COMMIT_DAYS`) | Auto-archive Authority-2 `git_commit` pending events (excluding `revert`) older than `N` days into L2 (`0` disables). |
+| `--pending-ttl-pr-days <N>` | integer | `0` (`SOPHIE_PENDING_TTL_PR_DAYS`) | Auto-archive Authority-1 PR pending events older than `N` days (`0` disables; PR decisions stay pending by default). |
 
 ---
 
@@ -233,12 +241,14 @@ sophie harvest --no-pr
 
 ## `sophie pending`
 
-Lists uncodified harvested signals (`status = 'pending'`) ordered by truth precedence (**Authority 1 PRs → Authority 2 git commits → Authority 3 session steers**), along with automatic **conflict hints** whenever a PR overlaps a session steer's branch or file paths. Conflict hints cross-check the full pending PR/session set for the scoped repo(s), so `--limit`, `--offset`, or `--source` never hides an overlap for events on the returned page.
+Lists uncodified harvested signals (`status = 'pending'`) ordered by truth precedence (**Authority 1 PRs → Authority 2 git commits → Authority 3 session steers**), grouped into **episode `clusters`** (by shared non-default branch, durable ref, or overlapping file paths) along with automatic **conflict hints** whenever a PR overlaps a session steer's branch or file paths. Conflict hints cross-check the full pending PR/session set for the scoped repo(s), so `--limit`, `--offset`, or `--source` never hides an overlap for events on the returned page.
 
-**Why use it:** Starting point for a manual or scheduled retro pass—lets you or an agent triage what's worth distilling into L0 `lessons` or hardening into tests/CI/scripts, and dismiss low-signal noise.
+Pass `--decay` to losslessly auto-archive stale pending signals into `status = 'archived'` (keeping them 100% searchable in L2 `sophie search` / `sophie sql` and L1 scent while keeping the pending queue crisp). By default, Authority-3 `session_steer` signals decay after 14 days, Authority-2 non-`revert` commits decay after 30 days, and Authority-1 PR signals + `revert` commits never decay.
+
+**Why use it:** Starting point for a manual or scheduled retro pass—lets you or an agent triage related PRs, commits, and steers as cohesive episodes and keep the queue free of stale backlog.
 
 ```sh
-# Review pending items for the current repo
+# Review pending items & episode clusters for the current repo
 sophie pending
 
 # Page across all tracked repos
@@ -246,22 +256,81 @@ sophie pending --all --limit 80 --offset 0
 
 # Focus only on high-authority PR review comments (still emits PR-vs-session conflict hints)
 sophie pending --all --source pr_review
+
+# Preview or run lossless TTL decay of stale pending signals into L2
+sophie pending --all --decay --dry-run
+sophie pending --all --decay --session-ttl-days 14 --commit-ttl-days 30
 ```
 
 | Flag | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--repo <PATH\|ID>` | string | current dir | Filter to a specific repo path or canonical ID (`owner/repo`). |
-| `--all` | bool | `false` | Show pending events across all tracked repositories. |
+| `--all` | bool | `false` | Show or decay pending events across all tracked repositories. |
 | `--source <KIND>` | string | none | Filter by `pr_description`, `pr_review`, `git_commit`, or `session_steer`. |
 | `--limit <N>` | integer | `40` | Maximum pending events to return (capped at 200). |
 | `--offset <N>` | integer | `0` | Row offset for paginating through pending events. |
-| `--json` | bool | `false` | Print machine-readable JSON (`events`, `total_pending`, `offset`, `conflict_hints`, `precedence_rule`). |
+| `--decay` | bool | `false` | Losslessly transition stale pending events to `status = 'archived'` instead of listing pending events. |
+| `--dry-run` | bool | `false` | With `--decay`, preview counts of events that would be archived without modifying the store. |
+| `--session-ttl-days <N>` | integer | `14` | With `--decay`, archive Authority-3 `session_steer` pending events older than `N` days (`0` disables). |
+| `--commit-ttl-days <N>` | integer | `30` | With `--decay`, archive Authority-2 `git_commit` pending events (excluding `revert`) older than `N` days (`0` disables). |
+| `--pr-ttl-days <N>` | integer | `0` | With `--decay`, archive Authority-1 PR pending events older than `N` days (`0` disables). |
+| `--json` | bool | `false` | Print machine-readable JSON (`events`, `total_pending`, `offset`, `clusters`, `conflict_hints`, `precedence_rule`, or `DecayPendingResponse` with `--decay`). |
+
+---
+
+## `sophie retro`
+
+Triggers an AI-assisted retro pass over `sophie`'s pending queue using your **already-authenticated local coding-agent CLI** (`claude`, `codex`, `opencode`, or `agy`)—preserving `sophie`'s zero-API-key design—or prints a deterministic, self-contained retro prompt (`--runner print`) for custom schedulers and harnesses like T3 Code.
+
+Before launching any agent, `sophie retro` evaluates cheap deterministic Rust gates (`$0`):
+1. **Cooldown gate (`--cooldown-hours`):** Skips immediately if a successful retro already ran for this scope within the cooldown window (tracked in `<data_dir>/retro_cooldowns.json`, zero DB writes).
+2. **Optional harvest (`--harvest`):** Runs an incremental harvest so timers/cron jobs can harvest and retro in one command.
+3. **Lossless TTL decay (default on, skip with `--no-decay`):** Archives stale A3/A2 pending noise into L2 first so you never burn LLM tokens on old brainstorming.
+4. **Pending threshold gate (`--if-pending`, `--if-pr-pending`):** Launches the agent only when `total_pending >= --if-pending` **or** (when `> 0`) `pr_pending >= --if-pr-pending`.
+
+**Why use it:** Lets you drain `pending` automatically on a nightly timer or manually in one command without storing API keys in `sophie` or triaging signals by hand.
+
+```sh
+# Preview gates, selected runner command, and retro prompt without launching an agent
+sophie retro --all --dry-run
+
+# Run a retro pass on the current repo using auto-detected local CLI
+sophie retro
+
+# Emit the deterministic prompt only (useful for piping or T3 Code scheduled tasks)
+sophie retro --all --runner print
+
+# Recommended scheduled command (cron / systemd timer / launchd):
+# harvest -> decay stale noise -> run only if >=10 pending or >=2 PR reviews, max once/24h
+sophie retro --all --harvest --if-pending 10 --if-pr-pending 2 --cooldown-hours 24
+
+# Pin a specific local CLI and cheaper/faster model
+sophie retro --all --runner claude --model haiku --if-pending 10 --cooldown-hours 24
+```
+
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--repo <PATH\|ID>` | string | current dir | Scope retro to a specific repo path or canonical ID (`owner/repo`). |
+| `--all` | bool | `false` | Triage pending signals across all tracked repositories. |
+| `--harvest` | bool | `false` | Run an incremental harvest before checking pending counts (ignored on `--dry-run`). |
+| `--runner <RUNNER>` | enum | `auto` | Agent CLI to invoke: `auto` (first detected of `claude`, `codex`, `opencode`, `agy`), `claude`, `codex`, `opencode`, `agy`, or `print` (emit prompt to stdout only). |
+| `--model <MODEL>` | string | none | Optional model override passed through to the selected runner (`--model` / `-m`). |
+| `--if-pending <N>` | integer | `1` | Minimum total pending events required to run the agent (`0` disables this threshold). |
+| `--if-pr-pending <N>` | integer | `0` | Also trigger if Authority-1 PR pending events reach `N` even when total pending `< --if-pending` (`0` disables). |
+| `--cooldown-hours <H>` | integer | `0` | Minimum hours between successful runs for the same scope (`0` disables cooldown). |
+| `--no-decay` | bool | `false` | Skip running lossless pending TTL decay before checking pending counts. |
+| `--session-ttl-days <N>` | integer | `14` | TTL in days for Authority-3 `session_steer` decay (`0` disables). |
+| `--commit-ttl-days <N>` | integer | `30` | TTL in days for Authority-2 non-`revert` commit decay (`0` disables). |
+| `--pr-ttl-days <N>` | integer | `0` | TTL in days for Authority-1 PR decay (`0` disables). |
+| `--max-events <N>` | integer | `40` | Maximum pending events targeted in one retro pass (capped at 200). |
+| `--dry-run` | bool | `false` | Check gates and preview the runner command + prompt without invoking the agent. |
+| `--json` | bool | `false` | Print machine-readable JSON (`RetroReport`). |
 
 ---
 
 ## `sophie recall`
 
-Retrieves **L0** active/codified `lessons` and `dead_end`s (automatically excluding `superseded` and `dismissed` entries), ranked by BM25 relevance, file path match, authority, net helpfulness votes, and recall frequency—alongside **L1** high-scent pointers into matching `raw_events`.
+Retrieves **L0** active/codified `lessons` and `dead_end`s (automatically excluding `superseded` and `dismissed` entries), ranked by BM25 relevance, file path match, authority, net helpfulness votes, and recall frequency—alongside **L1** high-scent pointers into matching `raw_events` and an optional low-noise `pending_hint` when matching pending signals exist or the repo backlog crosses a threshold (gated by an in-memory 4-hour per-repo cooldown; omitted during `sophie eval`).
 
 **Why use it:** Run right before editing unfamiliar or sensitive subsystems. All arguments are optional: pass a keyword query when you know the topic, `--path` when you want file-scoped warnings for *unknown unknowns* you wouldn't know to search for, or neither for a repo overview.
 
@@ -290,7 +359,7 @@ sophie recall "unsafe" --scent-limit 0
 | `--no-codified` | bool | `false` | Show only uncodified `active` lessons (useful when looking for pitfalls that still need tests/CI). |
 | `--limit <N>` | integer | `15` | Maximum L0 lessons to return (capped at 100). |
 | `--scent-limit <N>` | integer | `5` | Maximum L1 raw-event scent pointers to include alongside lessons (`0` disables, capped at 25). |
-| `--json` | bool | `false` | Print machine-readable JSON (`lessons`, `total_matched`, `related_events`). |
+| `--json` | bool | `false` | Print machine-readable JSON (`lessons`, `total_matched`, `related_events`, optional `pending_hint`). |
 
 ---
 
@@ -549,10 +618,10 @@ Every query and write command is exposed natively over `bebox`'s Streamable HTTP
 
 | MCP Tool | Equivalent CLI | Read-Only | Key MCP Parameters | Purpose |
 | :--- | :--- | :---: | :--- | :--- |
-| `sophie_recall` | `sophie recall` | Yes | `repo`, `query`, `paths`, `include_global`, `include_codified`, `limit`, `scent_limit` | L0 hot lessons + L1 raw-event scent pointers |
+| `sophie_recall` | `sophie recall` | Yes | `repo`, `query`, `paths`, `include_global`, `include_codified`, `limit`, `scent_limit` | L0 hot lessons + L1 raw-event scent + optional cooldown-gated `pending_hint` |
 | `sophie_search` | `sophie search` | Yes | `query`, `repo`, `source_kind`, `paths`, `include_dismissed`, `limit` | L2 BM25 search across all `raw_events` |
 | `sophie_sql` | `sophie sql` | Yes | `sql` (req), `max_rows` | L2 strictly read-only SQL over `rodedb` |
-| `sophie_pending` | `sophie pending` | Yes | `repo`, `source_kind`, `limit`, `offset` | Uncodified pending queue + PR-vs-session conflict hints |
+| `sophie_pending` | `sophie pending` | Yes | `repo`, `source_kind`, `limit`, `offset` | Uncodified pending queue + branch/path episode `clusters` + PR-vs-session conflict hints |
 | `sophie_learn` | `sophie learn` | No | `title` (req), `body` (req), `repo`, `scope`, `kind`, `authority`, `paths`, `durable_ref`, `consume_event_ids`, `supersedes` | Save L0 rule / `dead_end`, consume events, supersede old lessons |
 | `sophie_codify` | `sophie codify` | No | `lesson_id` (req), `kind` (req), `path` (req), `commit` | Mark lesson hardened (`test`, `script`, `ci`, `skill`, `doc`) |
 | `sophie_supersede` | `sophie supersede` | No | `old_lesson_id` (req), `new_lesson_id` (req) | Retire an older lesson in favor of a higher-authority one |

@@ -478,11 +478,22 @@ pub struct EventScent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingHint {
+    pub repo_pending: usize,
+    pub pr_pending: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matching_pending_ids: Vec<String>,
+    pub nudge: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecallResponse {
     pub lessons: Vec<LessonView>,
     pub total_matched: usize,
     #[serde(default)]
     pub related_events: Vec<EventScent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_hint: Option<PendingHint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -547,14 +558,78 @@ pub struct ConflictHint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingCluster {
+    pub key: String,
+    pub repo_id: String,
+    pub label: String,
+    pub branch: String,
+    pub paths: Vec<String>,
+    pub highest_authority: i64,
+    pub event_ids: Vec<String>,
+    pub conflict_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingResponse {
     pub events: Vec<RawEventView>,
     #[serde(default)]
     pub total_pending: usize,
     #[serde(default)]
     pub offset: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clusters: Vec<PendingCluster>,
     pub conflict_hints: Vec<ConflictHint>,
     pub precedence_rule: String,
+}
+
+pub const DEFAULT_SESSION_PENDING_TTL_DAYS: u64 = 14;
+pub const DEFAULT_COMMIT_PENDING_TTL_DAYS: u64 = 30;
+pub const DEFAULT_PR_PENDING_TTL_DAYS: u64 = 0;
+
+fn default_session_ttl_days() -> u64 {
+    DEFAULT_SESSION_PENDING_TTL_DAYS
+}
+
+fn default_commit_ttl_days() -> u64 {
+    DEFAULT_COMMIT_PENDING_TTL_DAYS
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecayPendingRequest {
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// Auto-archive Authority-3 `session_steer` pending events older than this many days (`0` disables).
+    #[serde(default = "default_session_ttl_days")]
+    pub session_ttl_days: u64,
+    /// Auto-archive Authority-2 `git_commit` pending events (excluding `revert`) older than this many days (`0` disables).
+    #[serde(default = "default_commit_ttl_days")]
+    pub commit_ttl_days: u64,
+    /// Auto-archive Authority-1 PR events older than this many days (`0` disables; default never decays PRs).
+    #[serde(default)]
+    pub pr_ttl_days: u64,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+impl Default for DecayPendingRequest {
+    fn default() -> Self {
+        Self {
+            repo: None,
+            session_ttl_days: DEFAULT_SESSION_PENDING_TTL_DAYS,
+            commit_ttl_days: DEFAULT_COMMIT_PENDING_TTL_DAYS,
+            pr_ttl_days: DEFAULT_PR_PENDING_TTL_DAYS,
+            dry_run: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecayPendingResponse {
+    pub archived_total: usize,
+    pub archived_session: usize,
+    pub archived_commit: usize,
+    pub archived_pr: usize,
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

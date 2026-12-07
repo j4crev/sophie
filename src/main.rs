@@ -10,16 +10,19 @@ use sophie::harvest::{
     resolve_repo_meta,
 };
 use sophie::init::{self, HarnessState, InitOptions};
+use sophie::retro::{self, RetroOptions, RetroRunner};
 use sophie::server::{
     self, DEFAULT_HARVEST_INTERVAL_SECS, DEFAULT_LISTEN, ServerOptions, default_data_dir,
 };
 use sophie::service;
 use sophie::types::{
-    CodifyRequest, CodifyResponse, FeedbackRequest, FeedbackResponse, LearnRequest, LearnResponse,
-    MetricsRequest, MetricsResponse, PendingRequest, PendingResponse, RecallRequest,
-    RecallResponse, RegisterRepoResponse, RepoMeta, SearchRequest, SearchResponse, SqlQueryRequest,
-    SqlQueryResponse, StatusRequest, StatusResponse, SupersedeRequest, SupersedeResponse,
-    WatchListResponse, WatchMutateRequest, WatchMutateResponse, authority,
+    CodifyRequest, CodifyResponse, DEFAULT_COMMIT_PENDING_TTL_DAYS, DEFAULT_PR_PENDING_TTL_DAYS,
+    DEFAULT_SESSION_PENDING_TTL_DAYS, DecayPendingRequest, DecayPendingResponse, FeedbackRequest,
+    FeedbackResponse, LearnRequest, LearnResponse, MetricsRequest, MetricsResponse, PendingRequest,
+    PendingResponse, RecallRequest, RecallResponse, RegisterRepoResponse, RepoMeta, SearchRequest,
+    SearchResponse, SqlQueryRequest, SqlQueryResponse, StatusRequest, StatusResponse,
+    SupersedeRequest, SupersedeResponse, WatchListResponse, WatchMutateRequest,
+    WatchMutateResponse, authority,
 };
 use sophie::upgrade::{self, UpgradeOptions};
 
@@ -134,6 +137,9 @@ enum Commands {
         /// Skip appending global agent instruction snippets (`CLAUDE.md` / `AGENTS.md` / `GEMINI.md`).
         #[arg(long)]
         no_instructions: bool,
+        /// Skip installing the `/sophie-retro` skill in detected harnesses.
+        #[arg(long)]
+        no_skills: bool,
         /// Preview all changes without modifying any files or services.
         #[arg(long)]
         dry_run: bool,
@@ -201,6 +207,27 @@ enum Commands {
         /// Extra repository paths or parent workspace directories to scan for git repos (repeatable).
         #[arg(long = "watch", env = "SOPHIE_WATCH_DIRS", value_delimiter = ',')]
         watch_dirs: Vec<PathBuf>,
+        /// Auto-archive Authority-3 `session_steer` pending events older than this many days (`0` disables).
+        #[arg(
+            long,
+            env = "SOPHIE_PENDING_TTL_SESSION_DAYS",
+            default_value_t = DEFAULT_SESSION_PENDING_TTL_DAYS
+        )]
+        pending_ttl_session_days: u64,
+        /// Auto-archive Authority-2 `git_commit` pending events (excluding `revert`) older than this many days (`0` disables).
+        #[arg(
+            long,
+            env = "SOPHIE_PENDING_TTL_COMMIT_DAYS",
+            default_value_t = DEFAULT_COMMIT_PENDING_TTL_DAYS
+        )]
+        pending_ttl_commit_days: u64,
+        /// Auto-archive Authority-1 PR pending events older than this many days (`0` disables; default never decays PRs).
+        #[arg(
+            long,
+            env = "SOPHIE_PENDING_TTL_PR_DAYS",
+            default_value_t = DEFAULT_PR_PENDING_TTL_DAYS
+        )]
+        pending_ttl_pr_days: u64,
     },
 
     /// Deterministically harvest git commits, GitHub PRs/reviews, and local coding-agent sessions.
@@ -303,12 +330,12 @@ enum Commands {
         json: bool,
     },
 
-    /// List uncodified harvested signals ordered by authority (PR > commit > session).
+    /// List uncodified harvested signals ordered by authority (PR > commit > session), or decay stale pending events into L2.
     Pending {
         /// Repository path or canonical repo ID. Defaults to current directory.
         #[arg(long)]
         repo: Option<String>,
-        /// Show pending signals across all repositories.
+        /// Show or decay pending signals across all repositories.
         #[arg(long)]
         all: bool,
         /// Filter by source kind (`pr_description`, `pr_review`, `git_commit`, `session_steer`).
@@ -320,6 +347,70 @@ enum Commands {
         /// Row offset for paginating through pending events.
         #[arg(long, default_value_t = 0)]
         offset: usize,
+        /// Losslessly archive stale pending signals into L2 `archived` status instead of listing them.
+        #[arg(long)]
+        decay: bool,
+        /// Preview which stale pending signals `--decay` would archive without modifying the store.
+        #[arg(long)]
+        dry_run: bool,
+        /// TTL in days for Authority-3 `session_steer` pending events when running `--decay` (`0` disables).
+        #[arg(long, default_value_t = DEFAULT_SESSION_PENDING_TTL_DAYS)]
+        session_ttl_days: u64,
+        /// TTL in days for Authority-2 `git_commit` pending events (excluding `revert`) when running `--decay` (`0` disables).
+        #[arg(long, default_value_t = DEFAULT_COMMIT_PENDING_TTL_DAYS)]
+        commit_ttl_days: u64,
+        /// TTL in days for Authority-1 PR pending events when running `--decay` (`0` disables; default never decays PRs).
+        #[arg(long, default_value_t = DEFAULT_PR_PENDING_TTL_DAYS)]
+        pr_ttl_days: u64,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Triage pending signals via an already-authenticated local coding-agent CLI (or emit a deterministic retro prompt).
+    Retro {
+        /// Repository path or canonical repo ID. Defaults to current directory unless `--all`.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Triage pending signals across all tracked repositories.
+        #[arg(long)]
+        all: bool,
+        /// Run an incremental harvest before checking pending counts (convenient for cron/systemd timers).
+        #[arg(long)]
+        harvest: bool,
+        /// Runner to invoke: `auto` (default), `claude`, `codex`, `opencode`, `agy`, or `print` (emit prompt only).
+        #[arg(long, default_value = "auto")]
+        runner: RetroRunner,
+        /// Optional model override passed through to the selected agent CLI.
+        #[arg(long)]
+        model: Option<String>,
+        /// Minimum total pending events required to run the agent (`0` disables this threshold).
+        #[arg(long, default_value_t = 1)]
+        if_pending: usize,
+        /// Also trigger if Authority-1 PR pending events reach this count (`0` disables).
+        #[arg(long, default_value_t = 0)]
+        if_pr_pending: usize,
+        /// Minimum hours between successful retro runs for the same scope (`0` disables cooldown).
+        #[arg(long, default_value_t = 0)]
+        cooldown_hours: u64,
+        /// Skip running lossless pending TTL decay before checking pending counts.
+        #[arg(long)]
+        no_decay: bool,
+        /// TTL in days for Authority-3 `session_steer` pending decay (`0` disables).
+        #[arg(long, default_value_t = DEFAULT_SESSION_PENDING_TTL_DAYS)]
+        session_ttl_days: u64,
+        /// TTL in days for Authority-2 `git_commit` pending decay (`0` disables).
+        #[arg(long, default_value_t = DEFAULT_COMMIT_PENDING_TTL_DAYS)]
+        commit_ttl_days: u64,
+        /// TTL in days for Authority-1 PR pending decay (`0` disables).
+        #[arg(long, default_value_t = DEFAULT_PR_PENDING_TTL_DAYS)]
+        pr_ttl_days: u64,
+        /// Maximum pending events to target in one retro pass (capped at 200).
+        #[arg(long, default_value_t = 40)]
+        max_events: usize,
+        /// Evaluate gates and preview the runner command + prompt without invoking the agent.
+        #[arg(long)]
+        dry_run: bool,
         /// Print machine-readable JSON output.
         #[arg(long)]
         json: bool,
@@ -474,6 +565,7 @@ async fn run(
             no_service,
             no_mcp,
             no_instructions,
+            no_skills,
             dry_run,
             json,
         } => {
@@ -487,6 +579,7 @@ async fn run(
                     install_service: !no_service,
                     configure_mcp: !no_mcp,
                     configure_instructions: !no_instructions,
+                    configure_skills: !no_skills,
                     dry_run,
                 },
             )
@@ -698,6 +791,9 @@ async fn run(
             listen,
             harvest_interval,
             watch_dirs,
+            pending_ttl_session_days,
+            pending_ttl_commit_days,
+            pending_ttl_pr_days,
         } => {
             tracing_subscriber::fmt()
                 .with_env_filter(
@@ -711,6 +807,9 @@ async fn run(
                 ServerOptions {
                     harvest_interval_secs: harvest_interval,
                     watch_dirs,
+                    pending_ttl_session_days,
+                    pending_ttl_commit_days,
+                    pending_ttl_pr_days,
                     ..ServerOptions::default()
                 },
             )
@@ -868,6 +967,11 @@ async fn run(
             source,
             limit,
             offset,
+            decay,
+            dry_run,
+            session_ttl_days,
+            commit_ttl_days,
+            pr_ttl_days,
             json,
         } => {
             let client = SophieClient::new(url, data_dir, autostart);
@@ -876,6 +980,33 @@ async fn run(
             } else {
                 resolve_and_register_cli_repo(&client, repo.as_deref()).await
             };
+            if decay {
+                let resp: DecayPendingResponse = client
+                    .post_json(
+                        "/v1/pending/decay",
+                        &DecayPendingRequest {
+                            repo: repo_id,
+                            session_ttl_days,
+                            commit_ttl_days,
+                            pr_ttl_days,
+                            dry_run,
+                        },
+                    )
+                    .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+                } else {
+                    println!(
+                        "{} {} stale pending event(s) into L2 archived (session={}, commit={}, pr={})",
+                        if resp.dry_run { "Would archive" } else { "Archived" },
+                        resp.archived_total,
+                        resp.archived_session,
+                        resp.archived_commit,
+                        resp.archived_pr
+                    );
+                }
+                return Ok(());
+            }
             let resp: PendingResponse = client
                 .post_json(
                     "/v1/pending",
@@ -891,6 +1022,81 @@ async fn run(
                 println!("{}", serde_json::to_string_pretty(&resp).unwrap());
             } else {
                 print_pending(&resp);
+            }
+            Ok(())
+        }
+        Commands::Retro {
+            repo,
+            all,
+            harvest,
+            runner,
+            model,
+            if_pending,
+            if_pr_pending,
+            cooldown_hours,
+            no_decay,
+            session_ttl_days,
+            commit_ttl_days,
+            pr_ttl_days,
+            max_events,
+            dry_run,
+            json,
+        } => {
+            let client = SophieClient::new(url, data_dir.clone(), autostart);
+            let repo_id = if all {
+                None
+            } else {
+                resolve_and_register_cli_repo(&client, repo.as_deref()).await
+            };
+            if harvest && !dry_run {
+                if all {
+                    harvest_all_quiet(&client).await?;
+                } else {
+                    let target_path = repo
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .filter(|p| p.exists())
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    if target_path.exists() {
+                        let _ = harvest_repo(
+                            &client,
+                            HarvestOptions {
+                                repo_path: target_path,
+                                include_git: true,
+                                include_pr: true,
+                                include_sessions: true,
+                                limit: 50,
+                                full: false,
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            let report = retro::run_retro(
+                &client,
+                RetroOptions {
+                    repo: repo_id,
+                    runner,
+                    model,
+                    if_pending,
+                    if_pr_pending,
+                    cooldown_hours,
+                    run_decay: !no_decay,
+                    session_ttl_days,
+                    commit_ttl_days,
+                    pr_ttl_days,
+                    max_events,
+                    dry_run,
+                    capture_output: json,
+                    data_dir,
+                },
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                retro::print_retro_report(&report);
             }
             Ok(())
         }
@@ -1151,6 +1357,34 @@ async fn run_harvest(
     Ok(())
 }
 
+async fn harvest_all_quiet(client: &SophieClient) -> Result<(), String> {
+    client.ensure_running().await?;
+    let tracked = fetch_tracked_repo_roots(client).await;
+    let watch_dirs = fetch_watched_dirs(client).await;
+    let repos = tokio::task::spawn_blocking(move || {
+        let session_paths = SessionPaths::detect();
+        discover_git_repos(&tracked, &watch_dirs, Some(&session_paths))
+    })
+    .await
+    .map_err(|e| format!("repo discovery task panicked: {e}"))?;
+
+    for repo_path in repos {
+        let _ = harvest_repo(
+            client,
+            HarvestOptions {
+                repo_path,
+                include_git: true,
+                include_pr: true,
+                include_sessions: true,
+                limit: 50,
+                full: false,
+            },
+        )
+        .await;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_harvest_all(
     client: &SophieClient,
@@ -1311,6 +1545,21 @@ fn print_init_report(report: &init::InitReport) {
             println!("  [{icon}] {:12} {} ({})", i.harness, i.detail, i.file_path);
         }
     }
+    if !report.skills.is_empty() {
+        println!("\nRetro Skills (`/sophie-retro`):");
+        for s in &report.skills {
+            if s.state == HarnessState::NotInstalled {
+                continue;
+            }
+            let icon = match s.state {
+                HarnessState::Configured => "++",
+                HarnessState::AlreadyConfigured => "ok",
+                HarnessState::WouldConfigure => "->",
+                _ => "!!",
+            };
+            println!("  [{icon}] {:12} {} ({})", s.harness, s.detail, s.file_path);
+        }
+    }
     if !report.watched_added.is_empty() {
         println!("\nWatched Directories Added:");
         for d in &report.watched_added {
@@ -1406,6 +1655,10 @@ fn print_recall(resp: &RecallResponse) {
         }
         println!();
     }
+
+    if let Some(hint) = &resp.pending_hint {
+        println!("Pending hint: {}", hint.nudge);
+    }
 }
 
 fn print_search(resp: &SearchResponse) {
@@ -1462,6 +1715,27 @@ fn print_pending(resp: &PendingResponse) {
         println!("Conflict hints (PR trumps session):");
         for h in &resp.conflict_hints {
             println!("  ! {}", h.guidance);
+        }
+        println!();
+    }
+    let multi_clusters: Vec<_> = resp
+        .clusters
+        .iter()
+        .filter(|c| c.event_ids.len() > 1 || c.conflict_count > 0)
+        .collect();
+    if !multi_clusters.is_empty() {
+        println!("Episode clusters ({} grouped):", multi_clusters.len());
+        for c in &multi_clusters {
+            println!(
+                "  * [{}] {} — {} events (highest A{}, {} conflict{}): {}",
+                c.repo_id,
+                c.label,
+                c.event_ids.len(),
+                c.highest_authority,
+                c.conflict_count,
+                if c.conflict_count == 1 { "" } else { "s" },
+                c.event_ids.join(", ")
+            );
         }
         println!();
     }

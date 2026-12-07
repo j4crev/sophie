@@ -13,6 +13,10 @@ use crate::harvest::sessions::SessionPaths;
 use crate::harvest::{
     HarvestOptions, discover_git_repos, fetch_tracked_repo_roots, fetch_watched_dirs, harvest_repo,
 };
+use crate::types::{
+    DEFAULT_COMMIT_PENDING_TTL_DAYS, DEFAULT_PR_PENDING_TTL_DAYS,
+    DEFAULT_SESSION_PENDING_TTL_DAYS, DecayPendingRequest, DecayPendingResponse,
+};
 
 const BEBOX_TOML_TEMPLATE: &str = include_str!("../config/bebox.toml");
 const SCHEMA_SQL: &str = include_str!("../config/schema.sql");
@@ -21,7 +25,7 @@ pub const DEFAULT_LISTEN: &str = "127.0.0.1:47291";
 pub const DEFAULT_HARVEST_INTERVAL_SECS: u64 = 900;
 
 /// MCP `instructions` advertised by `sophie serve`'s native `/mcp` endpoint.
-pub const MCP_INSTRUCTIONS: &str = "3-tier institutional engineering memory (L0 hot cache -> L1 high-scent index -> L2 lossless event log) and self-improving flywheel backed by bebox + rodedb. Call sophie_recall before editing unfamiliar or sensitive files for L0 rules/dead-ends plus L1 raw-event scent pointers; drill down into L2 history with sophie_search or read-only sophie_sql (BM25 + SQL over raw_events & lessons). Record zero-hop invariants, PR decisions, and dead-ends with sophie_learn (PR decisions trump earlier session brainstorms), harden recurring pitfalls into tests/CI/scripts with sophie_codify, and rate recalled lessons with sophie_feedback. Use branch_create + batched branch_call + branch_diff + branch_rm to dry-run speculative retro passes without mutating main.";
+pub const MCP_INSTRUCTIONS: &str = "3-tier institutional engineering memory (L0 hot cache -> L1 high-scent index -> L2 lossless event log) and self-improving flywheel backed by bebox + rodedb. Call sophie_recall before editing unfamiliar or sensitive files for L0 rules/dead-ends plus L1 raw-event scent pointers; drill down into L2 history with sophie_search or read-only sophie_sql (BM25 + SQL over raw_events & lessons). Record zero-hop invariants, PR decisions, and dead-ends with sophie_learn (PR decisions trump earlier session brainstorms), harden recurring pitfalls into tests/CI/scripts with sophie_codify, and rate recalled lessons with sophie_feedback. When sophie_recall returns a pending_hint matching the files you are editing, distill durable invariants with sophie_learn(consume_event_ids=...) or dismiss noise once done; for repo-wide pending backlogs, do not interrupt the user's current task—briefly offer to run /sophie-retro at the end of your reply. Use branch_create + batched branch_call + branch_diff + branch_rm to dry-run speculative retro passes without mutating main.";
 
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
@@ -41,6 +45,12 @@ pub struct ServerOptions {
     pub include_sessions: bool,
     /// Max items per source per repo per background sweep.
     pub harvest_limit: usize,
+    /// Auto-archive Authority-3 `session_steer` pending events older than this many days (`0` disables).
+    pub pending_ttl_session_days: u64,
+    /// Auto-archive Authority-2 `git_commit` pending events (excluding `revert`) older than this many days (`0` disables).
+    pub pending_ttl_commit_days: u64,
+    /// Auto-archive Authority-1 PR pending events older than this many days (`0` disables; default never decays PRs).
+    pub pending_ttl_pr_days: u64,
 }
 
 impl Default for ServerOptions {
@@ -54,6 +64,9 @@ impl Default for ServerOptions {
             include_pr: true,
             include_sessions: true,
             harvest_limit: 50,
+            pending_ttl_session_days: DEFAULT_SESSION_PENDING_TTL_DAYS,
+            pending_ttl_commit_days: DEFAULT_COMMIT_PENDING_TTL_DAYS,
+            pending_ttl_pr_days: DEFAULT_PR_PENDING_TTL_DAYS,
         }
     }
 }
@@ -278,6 +291,40 @@ async fn run_background_sweep(client: &SophieClient, opts: &ServerOptions) {
             repos = repos.len(),
             "background harvest sweep: all repositories up to date"
         );
+    }
+
+    // Losslessly decay stale A3/A2 pending signals into L2 `archived` (zero DB writes when idle).
+    if opts.pending_ttl_session_days > 0
+        || opts.pending_ttl_commit_days > 0
+        || opts.pending_ttl_pr_days > 0
+    {
+        match client
+            .post_json::<DecayPendingRequest, DecayPendingResponse>(
+                "/v1/pending/decay",
+                &DecayPendingRequest {
+                    repo: None,
+                    session_ttl_days: opts.pending_ttl_session_days,
+                    commit_ttl_days: opts.pending_ttl_commit_days,
+                    pr_ttl_days: opts.pending_ttl_pr_days,
+                    dry_run: false,
+                },
+            )
+            .await
+        {
+            Ok(decayed) if decayed.archived_total > 0 => {
+                tracing::info!(
+                    archived_total = decayed.archived_total,
+                    archived_session = decayed.archived_session,
+                    archived_commit = decayed.archived_commit,
+                    archived_pr = decayed.archived_pr,
+                    "background pending TTL decay archived stale events into L2"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "background pending TTL decay failed");
+            }
+        }
     }
 }
 

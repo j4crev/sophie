@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use crate::client::SophieClient;
 use crate::harvest::sessions::{SessionPaths, home_dir};
-use crate::init::{HarnessReport, HarnessState, inspect_harnesses};
+use crate::init::{HarnessReport, HarnessState, SkillReport, inspect_harnesses, inspect_skills};
 use crate::service::{self, ServiceStatus};
 use crate::types::{
     SqlQueryRequest, SqlQueryResponse, StatusRequest, StatusResponse, WatchListResponse,
@@ -39,6 +39,7 @@ pub struct DoctorReport {
     pub gh_installed: bool,
     pub gh_authenticated: bool,
     pub harnesses: Vec<HarnessReport>,
+    pub skills: Vec<SkillReport>,
     pub session_sources: Vec<SessionSourceDiagnostic>,
     pub watched_dirs: Vec<WatchedDirDiagnostic>,
     pub flywheel: Option<StatusResponse>,
@@ -68,6 +69,9 @@ pub async fn run_doctor(base_url: &str, data_dir: &Path) -> DoctorReport {
 
     let harnesses = home_dir()
         .map(|h| inspect_harnesses(&h))
+        .unwrap_or_default();
+    let skills = home_dir()
+        .map(|h| inspect_skills(&h))
         .unwrap_or_default();
 
     let detected_sessions = SessionPaths::detect();
@@ -212,6 +216,17 @@ pub async fn run_doctor(base_url: &str, data_dir: &Path) -> DoctorReport {
             unconfigured.join(", ")
         ));
     }
+    let missing_skills: Vec<&str> = skills
+        .iter()
+        .filter(|s| s.state == HarnessState::InstalledUnconfigured)
+        .map(|s| s.harness.as_str())
+        .collect();
+    if !missing_skills.is_empty() {
+        suggestions.push(format!(
+            "Installed harness(es) missing the `/sophie-retro` skill ({}): run `sophie init` to install it.",
+            missing_skills.join(", ")
+        ));
+    }
     if !gh_installed {
         suggestions.push(
             "`gh` CLI not found; install GitHub CLI to harvest PR descriptions and review comments."
@@ -244,6 +259,7 @@ pub async fn run_doctor(base_url: &str, data_dir: &Path) -> DoctorReport {
         gh_installed,
         gh_authenticated,
         harnesses,
+        skills,
         session_sources,
         watched_dirs,
         flywheel,
@@ -304,6 +320,21 @@ pub fn print_doctor(report: &DoctorReport) {
             HarnessState::NotInstalled => "--",
         };
         println!("  [{icon}] {:12} {}", h.name, h.detail);
+    }
+
+    if !report.skills.is_empty() {
+        println!("\nRetro Skills (`/sophie-retro`):");
+        for s in &report.skills {
+            if s.state == HarnessState::NotInstalled {
+                continue;
+            }
+            let icon = match s.state {
+                HarnessState::AlreadyConfigured | HarnessState::Configured => "ok",
+                HarnessState::InstalledUnconfigured | HarnessState::WouldConfigure => "!!",
+                HarnessState::NotInstalled => "--",
+            };
+            println!("  [{icon}] {:12} {}", s.harness, s.detail);
+        }
     }
 
     println!("\nLocal Session Sources:");

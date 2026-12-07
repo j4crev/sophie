@@ -89,10 +89,38 @@ sophie search "raft compaction" --all
 sophie sql "SELECT id, source_kind, title FROM raw_events WHERE search_text MATCH 'compaction' LIMIT 10"
 ```
 
-### 3. Record lessons and track codification
+### 3. Let agents triage pending signals (skill & scheduled retros)
+
+Harvested PR reviews, high-signal commits, and session steers enter `pending` automatically (stale A3 steers and A2 commits losslessly auto-archive into L2 after 14/30 days so the queue never bloats). You never have to triage them by hand:
+
+- **In-session with `/sophie-retro`:** `sophie init` installs the `/sophie-retro` skill in your detected coding agents (Claude Code, Codex, OpenCode, Antigravity, Cursor). Whenever `sophie_recall` spots matching pending signals or a growing backlog, your agent will quietly mention it at the end of a turn—just say `"yes"` or run `/sophie-retro` to distill durable L0 rules and dismiss noise.
+- **On-demand or scheduled with `sophie retro` (zero API keys):** `sophie retro` checks cheap Rust gates first (cooldown, lossless TTL decay, pending count) and only spawns your already-authenticated local agent CLI (`claude`, `codex`, `opencode`, or `agy`) when there's enough signal to triage:
 
 ```sh
-# Inspect uncodified pending signals (ordered PR > commit > session, with conflict hints)
+# Preview gates, runner command, and prompt without calling an agent
+sophie retro --all --dry-run
+
+# Run once right now using your auto-detected local agent CLI
+sophie retro --all
+
+# Print the retro prompt only (handy for T3 Code scheduled tasks or custom runners)
+sophie retro --all --runner print
+```
+
+**Quick scheduled-task setup (nightly, runs only if ≥10 pending or ≥2 PR reviews, max once/24h):**
+
+- **Cron (`crontab -e`):**
+  ```cron
+  0 3 * * * ~/.local/bin/sophie retro --all --harvest --if-pending 10 --if-pr-pending 2 --cooldown-hours 24
+  ```
+- **Linux (`systemd --user` timer):** create `~/.config/systemd/user/sophie-retro.service` (`ExecStart=%h/.local/bin/sophie retro --all --harvest --if-pending 10 --if-pr-pending 2 --cooldown-hours 24`) and `~/.config/systemd/user/sophie-retro.timer` (`OnCalendar=daily`, `Persistent=true`), then `systemctl --user enable --now sophie-retro.timer`.
+- **macOS (`launchd`):** add a `StartCalendarInterval` agent in `~/Library/LaunchAgents/` running the same `sophie retro --all --harvest ...` command.
+- **T3 Code:** create a daily scheduled task that runs `/sophie-retro` (or calls `sophie_pending` and distills any pending clusters).
+
+### 4. Record lessons manually and track codification
+
+```sh
+# Inspect uncodified pending signals (grouped into episode clusters with conflict hints)
 sophie pending --repo /path/to/repo
 
 # Save a self-contained zero-hop rule or dead-end
@@ -121,7 +149,7 @@ sophie eval --all
 - **Ephemeral CoW Branch tools:** `branch_create`, `branch_call` (single or batched), `branch_diff`, `branch_rm`
 
 **Recommended local setup:**
-1. Run `sophie init` (optionally with `--watch <path>`). It installs and starts `sophie serve` as a persistent user service (`systemd --user` / `launchd`), registers `http://127.0.0.1:47291/mcp` in every newly-detected harness (Claude Code, Codex, Antigravity, OpenCode, Cursor, T3 Code) without touching already-configured ones, and appends a concise agent usage snippet.
+1. Run `sophie init` (optionally with `--watch <path>`). It installs and starts `sophie serve` as a persistent user service (`systemd --user` / `launchd`), registers `http://127.0.0.1:47291/mcp` in every newly-detected harness (Claude Code, Codex, Antigravity, OpenCode, Cursor, T3 Code) without touching already-configured ones, installs the `/sophie-retro` skill, and appends a concise agent usage snippet.
 2. Add or remove watched folders live with `sophie watch add <dir>` / `sophie watch list` / `sophie watch remove <dir>`—no editing service files required. Any git repo touched by `sophie recall`/`learn`/`harvest` is also tracked automatically.
 3. Run `sophie doctor` anytime to check server health, MCP registrations, detected session stores, and flywheel metrics; run `sophie upgrade` to update and restart the service automatically.
 

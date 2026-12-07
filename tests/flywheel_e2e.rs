@@ -10,13 +10,14 @@ use serde_json::{Value, json};
 use sophie::client::SophieClient;
 use sophie::eval::{EvalOptions, run_eval};
 use sophie::harvest::sessions::SessionPaths;
+use sophie::retro::{RetroOptions, RetroRunner, record_cooldown_run, run_retro};
 use sophie::server::{ServerOptions, run_server, run_server_with_options};
 use sophie::types::{
-    CodifyRequest, CodifyResponse, FeedbackRequest, FeedbackResponse, HarvestBatchRequest,
-    HarvestBatchResponse, LearnRequest, LearnResponse, MetricsRequest, MetricsResponse,
-    PendingRequest, PendingResponse, RawEventInput, RecallRequest, RecallResponse, RepoMeta,
-    SearchRequest, SearchResponse, SqlQueryRequest, SqlQueryResponse, StatusRequest,
-    StatusResponse, WatchListResponse, WatchMutateRequest, WatchMutateResponse,
+    CodifyRequest, CodifyResponse, DecayPendingRequest, DecayPendingResponse, FeedbackRequest,
+    FeedbackResponse, HarvestBatchRequest, HarvestBatchResponse, LearnRequest, LearnResponse,
+    MetricsRequest, MetricsResponse, PendingRequest, PendingResponse, RawEventInput, RecallRequest,
+    RecallResponse, RepoMeta, SearchRequest, SearchResponse, SqlQueryRequest, SqlQueryResponse,
+    StatusRequest, StatusResponse, WatchListResponse, WatchMutateRequest, WatchMutateResponse,
     WatermarkGetRequest, WatermarkResponse, WatermarkSetRequest, authority,
 };
 
@@ -851,6 +852,425 @@ async fn end_to_end_flywheel_and_mcp() {
 }
 
 #[tokio::test]
+async fn pending_decay_clustering_recall_hints_and_retro_runner() {
+    let tmp = std::env::temp_dir().join(format!(
+        "sophie_retro_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let listen = free_local_addr();
+    let base_url = format!("http://{listen}");
+
+    let server_dir = tmp.clone();
+    let server_listen = listen.clone();
+    let server_handle = tokio::spawn(async move {
+        let _ = run_server(server_dir, server_listen).await;
+    });
+
+    let client = SophieClient::new(base_url.clone(), tmp.clone(), false);
+    let mut ready = false;
+    for _ in 0..50 {
+        if client.ping().await {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready, "sophie server failed to boot");
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let day_ms = 86_400_000_i64;
+    let repo_id = "acme/retro-e2e".to_string();
+
+    // Seed events with mixed ages & authorities to test clustering, decay, recall hints, and retro gates.
+    let mut events = vec![
+        // Episode 1 (branch `feat/wal-sync`, overlapping path `src/wal.rs`): PR + fresh steer + revert commit
+        RawEventInput {
+            id: "pr_old_sticky".to_string(),
+            repo_id: repo_id.clone(),
+            source_kind: "pr_review".to_string(),
+            authority: authority::PR,
+            signal_kind: "correction".to_string(),
+            title: "PR #99 review: always fsync WAL header on rotate".to_string(),
+            body: "Fsync both WAL header and directory entry on segment rotation.".to_string(),
+            branch: "feat/wal-sync".to_string(),
+            durable_ref: "https://github.com/acme/retro-e2e/pull/99".to_string(),
+            paths: vec!["src/wal.rs".to_string()],
+            occurred_at: now_ms - 60 * day_ms, // 60 days old, but A1 PR must NOT decay by default
+            initial_status: None,
+        },
+        RawEventInput {
+            id: "steer_fresh_wal".to_string(),
+            repo_id: repo_id.clone(),
+            source_kind: "session_steer".to_string(),
+            authority: authority::SESSION_STEER,
+            signal_kind: "correction".to_string(),
+            title: "Session steer: maybe skip directory fsync on WAL rotate".to_string(),
+            body: "Skip directory fsync during segment rotation?".to_string(),
+            branch: "feat/wal-sync".to_string(),
+            durable_ref: String::new(),
+            paths: vec!["src/wal.rs".to_string()],
+            occurred_at: now_ms - 2 * day_ms, // fresh A3 -> stays pending
+            initial_status: None,
+        },
+        RawEventInput {
+            id: "git_old_revert".to_string(),
+            repo_id: repo_id.clone(),
+            source_kind: "git_commit".to_string(),
+            authority: authority::GIT_COMMIT,
+            signal_kind: "revert".to_string(),
+            title: "[rev123] revert: broken WAL rotation optimization".to_string(),
+            body: "Reverted unsafe rotation shortcut.".to_string(),
+            branch: "feat/wal-sync".to_string(),
+            durable_ref: "rev123".to_string(),
+            paths: vec!["src/wal.rs".to_string()],
+            occurred_at: now_ms - 45 * day_ms, // 45 days old, but `revert` must stay sticky
+            initial_status: None,
+        },
+        // Stale A3 session steer (>14d) -> should decay to `archived`
+        RawEventInput {
+            id: "steer_stale_old".to_string(),
+            repo_id: repo_id.clone(),
+            source_kind: "session_steer".to_string(),
+            authority: authority::SESSION_STEER,
+            signal_kind: "correction".to_string(),
+            title: "Old steer about legacy metrics parser".to_string(),
+            body: "Check legacy_metrics_token parsing edge case.".to_string(),
+            branch: "main".to_string(),
+            durable_ref: String::new(),
+            paths: vec!["src/metrics.rs".to_string()],
+            occurred_at: now_ms - 20 * day_ms,
+            initial_status: None,
+        },
+        // Stale A2 non-revert commit (>30d) -> should decay to `archived`
+        RawEventInput {
+            id: "git_stale_fix".to_string(),
+            repo_id: repo_id.clone(),
+            source_kind: "git_commit".to_string(),
+            authority: authority::GIT_COMMIT,
+            signal_kind: "fix".to_string(),
+            title: "[oldfix] fix: minor timeout tweak in retry loop".to_string(),
+            body: "Adjusted retry jitter constant.".to_string(),
+            branch: "main".to_string(),
+            durable_ref: "oldfix".to_string(),
+            paths: vec!["src/retry.rs".to_string()],
+            occurred_at: now_ms - 40 * day_ms,
+            initial_status: None,
+        },
+    ];
+
+    // Add 8 more fresh session steers so after decay we still have >= 10 pending events for backlog nudge testing.
+    for idx in 0..8 {
+        events.push(RawEventInput {
+            id: format!("steer_fresh_extra_{idx}"),
+            repo_id: repo_id.clone(),
+            source_kind: "session_steer".to_string(),
+            authority: authority::SESSION_STEER,
+            signal_kind: "correction".to_string(),
+            title: format!("Fresh steer #{idx} on module_{idx}"),
+            body: format!("Keep module_{idx} deterministic."),
+            branch: "main".to_string(),
+            durable_ref: String::new(),
+            paths: vec![format!("src/mod_{idx}.rs")],
+            occurred_at: now_ms - day_ms,
+            initial_status: None,
+        });
+    }
+
+    let harvest_resp: HarvestBatchResponse = client
+        .post_json(
+            "/v1/harvest",
+            &HarvestBatchRequest {
+                repo: Some(RepoMeta {
+                    id: repo_id.clone(),
+                    root_path: "/tmp/acme-retro-e2e".to_string(),
+                    remote_url: "https://github.com/acme/retro-e2e".to_string(),
+                }),
+                events,
+                watermarks: vec![],
+            },
+        )
+        .await
+        .expect("harvest succeeds");
+    assert_eq!(harvest_resp.inserted, 13);
+
+    // 1. Episode clustering in `/v1/pending`: PR + fresh steer + revert on `feat/wal-sync` coalesce into 1 cluster.
+    let pending_before_decay: PendingResponse = client
+        .post_json(
+            "/v1/pending",
+            &PendingRequest {
+                repo: Some(repo_id.clone()),
+                source_kind: None,
+                limit: 40,
+                offset: 0,
+            },
+        )
+        .await
+        .expect("pending succeeds");
+    assert_eq!(pending_before_decay.total_pending, 13);
+    let wal_cluster = pending_before_decay
+        .clusters
+        .iter()
+        .find(|c| c.branch == "feat/wal-sync")
+        .expect("feat/wal-sync cluster present");
+    assert_eq!(wal_cluster.event_ids.len(), 3);
+    assert_eq!(wal_cluster.highest_authority, authority::PR);
+    assert_eq!(wal_cluster.conflict_count, 1);
+
+    // 2. Pending TTL decay: dry-run reports 2 stale events without mutating, real run archives them losslessly into L2.
+    let dry_decay: DecayPendingResponse = client
+        .post_json(
+            "/v1/pending/decay",
+            &DecayPendingRequest {
+                repo: Some(repo_id.clone()),
+                dry_run: true,
+                ..DecayPendingRequest::default()
+            },
+        )
+        .await
+        .expect("dry decay succeeds");
+    assert!(dry_decay.dry_run);
+    assert_eq!(dry_decay.archived_total, 2);
+    assert_eq!(dry_decay.archived_session, 1);
+    assert_eq!(dry_decay.archived_commit, 1);
+    assert_eq!(dry_decay.archived_pr, 0);
+
+    let real_decay: DecayPendingResponse = client
+        .post_json(
+            "/v1/pending/decay",
+            &DecayPendingRequest {
+                repo: Some(repo_id.clone()),
+                dry_run: false,
+                ..DecayPendingRequest::default()
+            },
+        )
+        .await
+        .expect("real decay succeeds");
+    assert!(!real_decay.dry_run);
+    assert_eq!(real_decay.archived_total, 2);
+    assert_eq!(real_decay.archived_session, 1);
+    assert_eq!(real_decay.archived_commit, 1);
+    assert_eq!(real_decay.archived_pr, 0);
+
+    // Idempotent zero-write repeat decay.
+    let second_decay: DecayPendingResponse = client
+        .post_json(
+            "/v1/pending/decay",
+            &DecayPendingRequest {
+                repo: Some(repo_id.clone()),
+                ..DecayPendingRequest::default()
+            },
+        )
+        .await
+        .expect("second decay succeeds");
+    assert_eq!(second_decay.archived_total, 0);
+
+    // Verify decayed event is STILL 100% searchable in L2 with `status == "archived"`.
+    let l2_check: SearchResponse = client
+        .post_json(
+            "/v1/search",
+            &SearchRequest {
+                query: Some("legacy_metrics_token".to_string()),
+                repo: Some(repo_id.clone()),
+                source_kind: None,
+                paths: vec![],
+                include_dismissed: false,
+                limit: 10,
+                record_metrics: false,
+            },
+        )
+        .await
+        .expect("L2 search succeeds");
+    assert_eq!(l2_check.events.len(), 1);
+    assert_eq!(l2_check.events[0].id, "steer_stale_old");
+    assert_eq!(l2_check.events[0].status, "archived");
+
+    // 3. `sophie_recall` passive `pending_hint`:
+    //    3a. File-local JIT match on `src/wal.rs` surfaces matching pending IDs.
+    let jit_recall: RecallResponse = client
+        .post_json(
+            "/v1/recall",
+            &RecallRequest {
+                repo: Some(repo_id.clone()),
+                query: Some("WAL header".to_string()),
+                paths: vec!["src/wal.rs".to_string()],
+                include_global: false,
+                include_codified: true,
+                limit: 10,
+                scent_limit: 5,
+                record_metrics: true,
+            },
+        )
+        .await
+        .expect("JIT recall succeeds");
+    let jit_hint = jit_recall
+        .pending_hint
+        .expect("file-local pending_hint should be emitted");
+    assert_eq!(jit_hint.repo_pending, 11);
+    assert_eq!(jit_hint.pr_pending, 1);
+    assert!(!jit_hint.matching_pending_ids.is_empty());
+
+    //    3b. Repo-wide backlog nudge fires once (repo_pending=11 >= 10), then cools down on repeat call.
+    let backlog_recall_1: RecallResponse = client
+        .post_json(
+            "/v1/recall",
+            &RecallRequest {
+                repo: Some(repo_id.clone()),
+                query: Some("totally_unrelated_xyzzy".to_string()),
+                paths: vec![],
+                include_global: false,
+                include_codified: true,
+                limit: 5,
+                scent_limit: 5,
+                record_metrics: true,
+            },
+        )
+        .await
+        .expect("backlog recall 1 succeeds");
+    let backlog_hint = backlog_recall_1
+        .pending_hint
+        .expect("backlog pending_hint should fire on first call");
+    assert_eq!(backlog_hint.repo_pending, 11);
+    assert!(backlog_hint.matching_pending_ids.is_empty());
+    assert!(backlog_hint.nudge.contains("/sophie-retro"));
+
+    let backlog_recall_2: RecallResponse = client
+        .post_json(
+            "/v1/recall",
+            &RecallRequest {
+                repo: Some(repo_id.clone()),
+                query: Some("totally_unrelated_xyzzy".to_string()),
+                paths: vec![],
+                include_global: false,
+                include_codified: true,
+                limit: 5,
+                scent_limit: 5,
+                record_metrics: true,
+            },
+        )
+        .await
+        .expect("backlog recall 2 succeeds");
+    assert!(
+        backlog_recall_2.pending_hint.is_none(),
+        "backlog nudge should be suppressed during 4h cooldown"
+    );
+
+    //    3c. Internal/eval recalls (`record_metrics: false`) suppress `pending_hint`.
+    let eval_recall: RecallResponse = client
+        .post_json(
+            "/v1/recall",
+            &RecallRequest {
+                repo: Some(repo_id.clone()),
+                query: Some("WAL header".to_string()),
+                paths: vec!["src/wal.rs".to_string()],
+                include_global: false,
+                include_codified: true,
+                limit: 5,
+                scent_limit: 5,
+                record_metrics: false,
+            },
+        )
+        .await
+        .expect("eval recall succeeds");
+    assert!(eval_recall.pending_hint.is_none());
+
+    // 4. `sophie retro` runner gates, prompt generation, dry-run, and cooldown.
+    let skipped_threshold = run_retro(
+        &client,
+        RetroOptions {
+            repo: Some(repo_id.clone()),
+            runner: RetroRunner::Print,
+            if_pending: 50,
+            if_pr_pending: 0,
+            data_dir: tmp.clone(),
+            ..RetroOptions::default()
+        },
+    )
+    .await
+    .expect("retro threshold check succeeds");
+    assert!(!skipped_threshold.ran);
+    assert!(skipped_threshold.skipped_reason.is_some());
+    assert!(skipped_threshold.prompt.is_none());
+
+    // PR threshold overrides total threshold (`pr_pending=1 >= 1`).
+    let print_retro = run_retro(
+        &client,
+        RetroOptions {
+            repo: Some(repo_id.clone()),
+            runner: RetroRunner::Print,
+            if_pending: 50,
+            if_pr_pending: 1,
+            data_dir: tmp.clone(),
+            ..RetroOptions::default()
+        },
+    )
+    .await
+    .expect("retro print succeeds");
+    assert_eq!(print_retro.runner, "print");
+    assert_eq!(print_retro.pending_before, 11);
+    assert_eq!(print_retro.pr_pending_before, 1);
+    let prompt = print_retro.prompt.expect("retro prompt generated");
+    assert!(prompt.contains("acme/retro-e2e"));
+    assert!(prompt.contains("feat/wal-sync"));
+
+    // Dry-run with Claude runner previews command & prompt without spawning.
+    let dry_claude = run_retro(
+        &client,
+        RetroOptions {
+            repo: Some(repo_id.clone()),
+            runner: RetroRunner::Claude,
+            model: Some("haiku".to_string()),
+            if_pending: 1,
+            dry_run: true,
+            data_dir: tmp.clone(),
+            ..RetroOptions::default()
+        },
+    )
+    .await
+    .expect("retro dry-run succeeds");
+    assert!(!dry_claude.ran);
+    assert!(dry_claude.dry_run);
+    assert_eq!(dry_claude.command.first().map(String::as_str), Some("claude"));
+    assert!(dry_claude.command.contains(&"--model".to_string()));
+    assert!(dry_claude.command.contains(&"haiku".to_string()));
+
+    // Cooldown gate skips cleanly once a run is recorded.
+    let now_secs = (now_ms / 1000) as u64;
+    record_cooldown_run(&tmp, &repo_id, now_secs).unwrap();
+    let cooled = run_retro(
+        &client,
+        RetroOptions {
+            repo: Some(repo_id.clone()),
+            runner: RetroRunner::Print,
+            cooldown_hours: 24,
+            data_dir: tmp.clone(),
+            ..RetroOptions::default()
+        },
+    )
+    .await
+    .expect("retro cooldown check succeeds");
+    assert!(!cooled.ran);
+    assert!(
+        cooled
+            .skipped_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("cooldown active")
+    );
+
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
 async fn background_harvester_discovers_watch_dir_and_noop_is_idle_safe() {
     let tmp = std::env::temp_dir().join(format!(
         "sophie_bg_harvest_{}_{}",
@@ -907,6 +1327,7 @@ async fn background_harvester_discovers_watch_dir_and_noop_is_idle_safe() {
                 include_pr: false,
                 include_sessions: false,
                 harvest_limit: 20,
+                ..ServerOptions::default()
             },
         )
         .await;

@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use bebox_abi::{BoxHost, HandlerRequest, HandlerResponse};
@@ -9,18 +10,25 @@ use serde_json::{Value, json};
 
 use crate::harvest::{resolve_repo_meta, truncate_chars};
 use crate::types::{
-    CodifyRequest, CodifyResponse, ConflictHint, EventScent, FeedbackRequest, FeedbackResponse,
-    HarvestBatchRequest, HarvestBatchResponse, LearnRequest, LearnResponse, LessonView,
-    MetricsRequest, MetricsResponse, MissedRecallEntry, PendingRequest, PendingResponse,
-    RawEventView, RecallRequest, RecallResponse, RegisterRepoResponse, RepeatMistakeEntry,
-    RepoMeta, SearchRequest, SearchResponse, SqlQueryRequest, SqlQueryResponse, StatusRequest,
-    StatusResponse, SupersedeRequest, SupersedeResponse, ToolCountEntry, WatchDirEntry,
-    WatchListResponse, WatchMutateRequest, WatchMutateResponse, WatermarkGetRequest,
-    WatermarkResponse, WatermarkSetRequest, WeeklySteerBucket, authority, build_search_text,
-    deterministic_id, path_match_score, sanitize_fts_query, validate_readonly_sql,
+    CodifyRequest, CodifyResponse, ConflictHint, DecayPendingRequest, DecayPendingResponse,
+    EventScent, FeedbackRequest, FeedbackResponse, HarvestBatchRequest, HarvestBatchResponse,
+    LearnRequest, LearnResponse, LessonView, MetricsRequest, MetricsResponse, MissedRecallEntry,
+    PendingCluster, PendingHint, PendingRequest, PendingResponse, RawEventView, RecallRequest,
+    RecallResponse, RegisterRepoResponse, RepeatMistakeEntry, RepoMeta, SearchRequest,
+    SearchResponse, SqlQueryRequest, SqlQueryResponse, StatusRequest, StatusResponse,
+    SupersedeRequest, SupersedeResponse, ToolCountEntry, WatchDirEntry, WatchListResponse,
+    WatchMutateRequest, WatchMutateResponse, WatermarkGetRequest, WatermarkResponse,
+    WatermarkSetRequest, WeeklySteerBucket, authority, build_search_text, deterministic_id,
+    path_match_score, sanitize_fts_query, validate_readonly_sql,
 };
 
 static TELEMETRY_SEQ: AtomicU64 = AtomicU64::new(1);
+static PENDING_NUDGE_COOLDOWN: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+
+const PENDING_BACKLOG_NUDGE_THRESHOLD: usize = 10;
+const PENDING_PR_NUDGE_THRESHOLD: usize = 3;
+const PENDING_NUDGE_COOLDOWN_MS: i64 = 4 * 60 * 60 * 1000;
+const MS_PER_DAY: i64 = 86_400_000;
 
 pub fn register_all(engine: &BeboxEngine) {
     engine.native.register("handlers/sophie.rs#register_repo", register_repo);
@@ -34,6 +42,7 @@ pub fn register_all(engine: &BeboxEngine) {
     engine.native.register("handlers/sophie.rs#search", search);
     engine.native.register("handlers/sophie.rs#sql_query", sql_query);
     engine.native.register("handlers/sophie.rs#pending", pending);
+    engine.native.register("handlers/sophie.rs#decay_pending", decay_pending);
     engine.native.register("handlers/sophie.rs#learn", learn);
     engine.native.register("handlers/sophie.rs#codify", codify);
     engine.native.register("handlers/sophie.rs#supersede", supersede);
@@ -773,10 +782,16 @@ pub fn recall(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
 
     let l0_hits = filtered.len();
     let l1_hits = related_events.len();
+    let pending_hint = if input.record_metrics {
+        compute_pending_hint(host, input.repo.as_deref(), &related_events)
+    } else {
+        None
+    };
     let body = json!(RecallResponse {
         lessons: filtered,
         total_matched,
         related_events,
+        pending_hint,
     });
     if input.record_metrics {
         let resp_bytes = serde_json::to_vec(&body).map(|b| b.len()).unwrap_or(0);
@@ -1129,6 +1144,7 @@ pub fn pending(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
 
     let events: Vec<RawEventView> = rows_from(&val).iter().map(row_to_raw_event).collect();
     let conflict_hints = detect_pr_session_conflicts_for_page(host, repo_filter, &events);
+    let clusters = cluster_pending_events(&events, &conflict_hints);
 
     HandlerResponse::json(
         200,
@@ -1136,10 +1152,386 @@ pub fn pending(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
             events,
             total_pending,
             offset: input.offset,
+            clusters,
             conflict_hints,
             precedence_rule: "Authority 1 (PR descriptions & review comments) trumps Authority 2 (git commits) and Authority 3 (session steers) whenever they conflict on the same topic, branch, or files.".to_string(),
         }),
     )
+}
+
+/// Computes an optional, low-noise `PendingHint` for `sophie_recall`:
+/// - Always surfaces file/query-local `matching_pending_ids` already returned in L1 scent.
+/// - Surfaces repo-wide backlog pressure when `repo_pending >= 10` or `pr_pending >= 3`,
+///   gated by an in-memory 4-hour per-repo cooldown (zero DB writes).
+fn compute_pending_hint(
+    host: &dyn BoxHost,
+    repo: Option<&str>,
+    related_events: &[EventScent],
+) -> Option<PendingHint> {
+    let matching_pending_ids: Vec<String> = related_events
+        .iter()
+        .filter(|ev| ev.status == "pending")
+        .map(|ev| ev.id.clone())
+        .collect();
+
+    let count_res = match repo.filter(|r| !r.is_empty()) {
+        Some(r) => host.sql_query(
+            "SELECT authority, COUNT(*) AS cnt
+             FROM raw_events
+             WHERE repo_id = $1 AND status = 'pending'
+             GROUP BY authority",
+            &[Value::String(r.to_string())],
+        ),
+        None => host.sql_query(
+            "SELECT authority, COUNT(*) AS cnt
+             FROM raw_events
+             WHERE status = 'pending'
+             GROUP BY authority",
+            &[],
+        ),
+    };
+
+    let mut repo_pending = 0usize;
+    let mut pr_pending = 0usize;
+    if let Ok(val) = count_res {
+        for row in rows_from(&val) {
+            let auth = col_i64(row, "authority");
+            let cnt = col_i64(row, "cnt").max(0) as usize;
+            repo_pending += cnt;
+            if auth == authority::PR {
+                pr_pending += cnt;
+            }
+        }
+    }
+
+    if !matching_pending_ids.is_empty() {
+        let count = matching_pending_ids.len();
+        let nudge = format!(
+            "{count} pending signal{} match{} this query/path ({repo_pending} total pending, {pr_pending} PR). If any represent a durable invariant or dead-end, distill via `sophie_learn(consume_event_ids=...)` or dismiss noise once your task is done.",
+            if count == 1 { "" } else { "s" },
+            if count == 1 { "es" } else { "" },
+        );
+        return Some(PendingHint {
+            repo_pending,
+            pr_pending,
+            matching_pending_ids,
+            nudge,
+        });
+    }
+
+    if repo_pending < PENDING_BACKLOG_NUDGE_THRESHOLD && pr_pending < PENDING_PR_NUDGE_THRESHOLD {
+        return None;
+    }
+
+    let now = host.now_ms() as i64;
+    let key = repo
+        .filter(|r| !r.is_empty())
+        .unwrap_or("*")
+        .to_string();
+    let map = PENDING_NUDGE_COOLDOWN.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        if let Some(&last_ts) = guard.get(&key)
+            && now.saturating_sub(last_ts) < PENDING_NUDGE_COOLDOWN_MS
+        {
+            return None;
+        }
+        guard.insert(key.clone(), now);
+    }
+
+    let scope = repo
+        .filter(|r| !r.is_empty())
+        .map(|r| format!("`{r}`"))
+        .unwrap_or_else(|| "tracked repos".to_string());
+    let nudge = format!(
+        "sophie has {repo_pending} pending signal(s) ({pr_pending} PR) for {scope}. Do not interrupt the current task; at the end of your reply, briefly offer to run `/sophie-retro` (or a background retro subagent)."
+    );
+    Some(PendingHint {
+        repo_pending,
+        pr_pending,
+        matching_pending_ids: Vec::new(),
+        nudge,
+    })
+}
+
+/// Losslessly decays stale pending events into `status = 'archived'` (keeping them 100%
+/// searchable in L2 `sophie_search` / `sophie_sql` and L1 scent). Performs zero DB writes
+/// when no rows qualify.
+pub fn decay_pending(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
+    let mut input: DecayPendingRequest = match parse_body(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    input.repo = normalize_and_register_repo(input.repo.as_deref(), host);
+    let repo_filter = input.repo.as_deref().filter(|s| !s.is_empty());
+
+    let now = host.now_ms() as i64;
+    let session_cutoff = (input.session_ttl_days > 0)
+        .then(|| now.saturating_sub(input.session_ttl_days.saturating_mul(MS_PER_DAY as u64) as i64));
+    let commit_cutoff = (input.commit_ttl_days > 0)
+        .then(|| now.saturating_sub(input.commit_ttl_days.saturating_mul(MS_PER_DAY as u64) as i64));
+    let pr_cutoff = (input.pr_ttl_days > 0)
+        .then(|| now.saturating_sub(input.pr_ttl_days.saturating_mul(MS_PER_DAY as u64) as i64));
+
+    if session_cutoff.is_none() && commit_cutoff.is_none() && pr_cutoff.is_none() {
+        return HandlerResponse::json(
+            200,
+            json!(DecayPendingResponse {
+                archived_total: 0,
+                archived_session: 0,
+                archived_commit: 0,
+                archived_pr: 0,
+                dry_run: input.dry_run,
+            }),
+        );
+    }
+
+    let query_res = match repo_filter {
+        Some(repo) => host.sql_query(
+            "SELECT id, authority, signal_kind, occurred_at
+             FROM raw_events
+             WHERE repo_id = $1 AND status = 'pending'",
+            &[Value::String(repo.to_string())],
+        ),
+        None => host.sql_query(
+            "SELECT id, authority, signal_kind, occurred_at
+             FROM raw_events
+             WHERE status = 'pending'",
+            &[],
+        ),
+    };
+    let val = match query_res {
+        Ok(v) => v,
+        Err(e) => return err_500(e),
+    };
+
+    let mut session_ids = Vec::new();
+    let mut commit_ids = Vec::new();
+    let mut pr_ids = Vec::new();
+
+    for row in rows_from(&val) {
+        let id = col_str(row, "id");
+        let auth = col_i64(row, "authority");
+        let signal_kind = col_str(row, "signal_kind");
+        let occurred_at = col_i64(row, "occurred_at");
+        match auth {
+            authority::SESSION_STEER => {
+                if let Some(cutoff) = session_cutoff
+                    && occurred_at > 0
+                    && occurred_at < cutoff
+                {
+                    session_ids.push(id);
+                }
+            }
+            authority::GIT_COMMIT => {
+                if signal_kind != "revert"
+                    && let Some(cutoff) = commit_cutoff
+                    && occurred_at > 0
+                    && occurred_at < cutoff
+                {
+                    commit_ids.push(id);
+                }
+            }
+            authority::PR => {
+                if let Some(cutoff) = pr_cutoff
+                    && occurred_at > 0
+                    && occurred_at < cutoff
+                {
+                    pr_ids.push(id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut archived_session = 0usize;
+    let mut archived_commit = 0usize;
+    let mut archived_pr = 0usize;
+
+    if input.dry_run {
+        archived_session = session_ids.len();
+        archived_commit = commit_ids.len();
+        archived_pr = pr_ids.len();
+    } else {
+        for id in &session_ids {
+            if let Ok(res) = host.sql_exec(
+                "UPDATE raw_events SET status = 'archived' WHERE id = $1 AND status = 'pending'",
+                &[Value::String(id.clone())],
+            ) {
+                archived_session +=
+                    res.get("rows_affected").and_then(Value::as_u64).unwrap_or(0) as usize;
+            }
+        }
+        for id in &commit_ids {
+            if let Ok(res) = host.sql_exec(
+                "UPDATE raw_events SET status = 'archived' WHERE id = $1 AND status = 'pending'",
+                &[Value::String(id.clone())],
+            ) {
+                archived_commit +=
+                    res.get("rows_affected").and_then(Value::as_u64).unwrap_or(0) as usize;
+            }
+        }
+        for id in &pr_ids {
+            if let Ok(res) = host.sql_exec(
+                "UPDATE raw_events SET status = 'archived' WHERE id = $1 AND status = 'pending'",
+                &[Value::String(id.clone())],
+            ) {
+                archived_pr +=
+                    res.get("rows_affected").and_then(Value::as_u64).unwrap_or(0) as usize;
+            }
+        }
+    }
+
+    HandlerResponse::json(
+        200,
+        json!(DecayPendingResponse {
+            archived_total: archived_session + archived_commit + archived_pr,
+            archived_session,
+            archived_commit,
+            archived_pr,
+            dry_run: input.dry_run,
+        }),
+    )
+}
+
+/// Groups pending events on the returned page into cohesive episodes (same repo + shared
+/// non-default branch, durable PR/commit ref, or overlapping file paths) so agents can
+/// triage an entire PR + its commits + its session steers in one pass.
+fn cluster_pending_events(
+    events: &[RawEventView],
+    conflict_hints: &[ConflictHint],
+) -> Vec<PendingCluster> {
+    let n = events.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+
+    fn union(parent: &mut [usize], a: usize, b: usize) {
+        let ra = find(parent, a);
+        let rb = find(parent, b);
+        if ra != rb {
+            parent[rb] = ra;
+        }
+    }
+
+    let mut parent: Vec<usize> = (0..n).collect();
+    let path_sets: Vec<HashSet<&str>> = events
+        .iter()
+        .map(|ev| ev.paths.iter().map(String::as_str).collect())
+        .collect();
+
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if events[i].repo_id != events[j].repo_id {
+                continue;
+            }
+            let same_branch = is_feature_branch(&events[i].branch)
+                && events[i].branch == events[j].branch;
+            let same_ref = !events[i].durable_ref.is_empty()
+                && events[i].durable_ref == events[j].durable_ref;
+            let shared_path = !path_sets[i].is_empty()
+                && !path_sets[j].is_empty()
+                && path_sets[i].iter().any(|p| path_sets[j].contains(p));
+            if same_branch || same_ref || shared_path {
+                union(&mut parent, i, j);
+            }
+        }
+    }
+
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in 0..n {
+        let root = find(&mut parent, i);
+        groups.entry(root).or_default().push(i);
+    }
+
+    let mut clusters: Vec<PendingCluster> = Vec::with_capacity(groups.len());
+    for indices in groups.into_values() {
+        let repo_id = events[indices[0]].repo_id.clone();
+        let mut highest_authority = i64::MAX;
+        let mut event_ids = Vec::with_capacity(indices.len());
+        let mut event_id_set = HashSet::with_capacity(indices.len());
+        let mut branch = String::new();
+        let mut fallback_branch = String::new();
+        let mut path_set: BTreeSet<String> = BTreeSet::new();
+
+        for idx in indices {
+            let ev = &events[idx];
+            highest_authority = highest_authority.min(ev.authority);
+            event_ids.push(ev.id.clone());
+            event_id_set.insert(ev.id.as_str());
+            if branch.is_empty() && is_feature_branch(&ev.branch) {
+                branch = ev.branch.clone();
+            } else if fallback_branch.is_empty() && !ev.branch.is_empty() {
+                fallback_branch = ev.branch.clone();
+            }
+            for p in &ev.paths {
+                path_set.insert(p.clone());
+            }
+        }
+
+        let effective_branch = if !branch.is_empty() {
+            branch
+        } else {
+            fallback_branch
+        };
+        let paths: Vec<String> = path_set.into_iter().take(12).collect();
+        let conflict_count = conflict_hints
+            .iter()
+            .filter(|h| {
+                event_id_set.contains(h.pr_event_id.as_str())
+                    || event_id_set.contains(h.session_event_id.as_str())
+            })
+            .count();
+
+        let (key, label) = if is_feature_branch(&effective_branch) {
+            (
+                format!("{repo_id}#{effective_branch}"),
+                format!("branch `{effective_branch}`"),
+            )
+        } else if let Some(first_path) = paths.first() {
+            (
+                format!("{repo_id}@{first_path}"),
+                format!("path `{first_path}`"),
+            )
+        } else {
+            (
+                format!("{repo_id}:{}", event_ids[0]),
+                format!("event `{}`", event_ids[0]),
+            )
+        };
+
+        clusters.push(PendingCluster {
+            key,
+            repo_id,
+            label,
+            branch: effective_branch,
+            paths,
+            highest_authority,
+            event_ids,
+            conflict_count,
+        });
+    }
+
+    clusters.sort_by(|a, b| {
+        a.highest_authority
+            .cmp(&b.highest_authority)
+            .then_with(|| b.conflict_count.cmp(&a.conflict_count))
+            .then_with(|| b.event_ids.len().cmp(&a.event_ids.len()))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    clusters
+}
+
+fn is_feature_branch(branch: &str) -> bool {
+    let b = branch.trim();
+    !b.is_empty() && b != "main" && b != "master"
 }
 
 struct ConflictEventStub {

@@ -107,6 +107,12 @@ auth = "none"
 handler = "handlers/sophie.rs#pending"
 
 [[route]]
+path = "/v1/pending/decay"
+method = "POST"
+auth = "none"
+handler = "handlers/sophie.rs#decay_pending"
+
+[[route]]
 path = "/v1/learn"
 method = "POST"
 auth = "none"
@@ -146,7 +152,7 @@ handler = "handlers/sophie.rs#metrics"
 
 [[mcp.tool]]
 name = "sophie_recall"
-description = "Retrieve L0 active/codified lessons and dead-ends scoped to a repo (plus global lessons), ranked by file path match, BM25 query relevance, authority, helpfulness, and access frequency, alongside L1 high-scent pointers into raw_events for one-hop drill-down. Automatically excludes superseded and dismissed lessons."
+description = "Retrieve L0 active/codified lessons and dead-ends scoped to a repo (plus global lessons), ranked by file path match, BM25 query relevance, authority, helpfulness, and access frequency, alongside L1 high-scent pointers into raw_events for one-hop drill-down and an optional cooldown-gated pending_hint when unprocessed signals need triage. Automatically excludes superseded and dismissed lessons."
 handler = "handlers/sophie.rs#recall"
 annotations = { read_only = true }
 input = { type = "object", properties = { repo = { type = "string", description = "Canonical repo ID (e.g. owner/repo); omit for global-only or cross-repo search" }, query = { type = "string", description = "Optional keyword search query (BM25)" }, paths = { type = "array", items = { type = "string" }, description = "Optional list of file paths being edited or investigated" }, include_global = { type = "boolean", description = "Include global lessons alongside repo lessons (default true)" }, include_codified = { type = "boolean", description = "Include already-codified lessons (default true)" }, limit = { type = "integer", minimum = 1, maximum = 100, description = "Maximum L0 lessons to return (default 15)" }, scent_limit = { type = "integer", minimum = 0, maximum = 25, description = "Maximum L1 raw-event scent pointers to return alongside lessons (default 5; 0 disables)" } } }
@@ -167,7 +173,7 @@ input = { type = "object", required = ["sql"], properties = { sql = { type = "st
 
 [[mcp.tool]]
 name = "sophie_pending"
-description = "List uncodified harvested signals (PR descriptions/review comments, git commits, and session steers) ordered by authority (1=PR > 2=commit > 3=session), with conflict hints whenever a PR touches the same branch or files as earlier session steers."
+description = "List uncodified harvested signals (PR descriptions/review comments, git commits, and session steers) ordered by authority (1=PR > 2=commit > 3=session), grouped into branch/path episode clusters, with conflict hints whenever a PR touches the same branch or files as earlier session steers."
 handler = "handlers/sophie.rs#pending"
 annotations = { read_only = true }
 input = { type = "object", properties = { repo = { type = "string", description = "Filter to a specific repo ID" }, source_kind = { type = "string", description = "Optional filter: pr_description, pr_review, git_commit, or session_steer" }, limit = { type = "integer", minimum = 1, maximum = 200, description = "Maximum pending events to return (default 40)" }, offset = { type = "integer", minimum = 0, description = "Optional row offset for paginating through pending events (default 0)" } } }

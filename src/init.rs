@@ -19,7 +19,47 @@ This environment has `sophie` installed (MCP tools `sophie_*` and CLI `sophie`) 
 - **Recall before editing unfamiliar or sensitive code:** call `sophie_recall` (or `sophie recall "<topic>" --path <file>`) for L0 rules/dead-ends and L1 raw-event scent; drill into L2 history with `sophie_search` or read-only `sophie_sql`.
 - **Record high-leverage L0 lessons in real time:** call `sophie_learn` for zero-hop invariants, pitfalls, PR decisions (`authority: 1`), and `dead_end`s (PR decisions trump earlier session brainstorms).
 - **Codify & rate:** call `sophie_codify` when a lesson is hardened into a test/script/CI check/doc, and `sophie_feedback` (`helpful` / `harmful` / `dismiss`) when a recalled lesson saves time or is stale.
+- **Triage pending signals:** when `sophie_recall` returns a `pending_hint` for the files you are editing, distill durable invariants with `sophie_learn(consume_event_ids=...)` or dismiss noise once done. Never interrupt the user's main task for bulk backlog triage—instead briefly offer to run `/sophie-retro` at the end of your reply.
 <!-- sophie:end -->
+"#;
+
+pub const RETRO_SKILL_NAME: &str = "sophie-retro";
+pub const RETRO_SKILL_CONTENT: &str = r#"---
+name: sophie-retro
+description: >-
+  Triage and distill pending harvested signals in `sophie` (PR reviews, git commits,
+  and agent session steers) into crisp L0 lessons/dead-ends, dismiss low-signal noise,
+  and surface top codification candidates.
+---
+
+# `sophie-retro` — Pending Signal Triage & Distillation
+
+Drain uncodified signals in `sophie`'s pending queue into high-leverage L0 institutional memory without losing L2 history.
+
+## Procedure
+
+1. **Fetch pending clusters:**
+   - Call `sophie_pending` scoped to the target `repo` (or omit `repo` to triage across all repos; paginate via `offset` if `total_pending` exceeds `limit`).
+   - If `total_pending == 0`, report that the queue is already clean and stop.
+   - Start from `clusters` and `conflict_hints` so related PR reviews, commits, and session steers on the same branch or files are processed as one cohesive episode.
+
+2. **Enforce truth precedence (`A1 > A2 > A3`):**
+   - `authority: 1` (`pr_description`, `pr_review`) trumps `authority: 2` (`git_commit`) and `authority: 3` (`session_steer`).
+   - Whenever `conflict_hints` flags a PR-vs-session overlap, let the PR's final decision win and consume or dismiss the earlier session brainstorm.
+
+3. **Check existing L0 memory before writing:**
+   - For each promising cluster, call `sophie_recall` with its topic/paths to avoid duplicating existing rules and to identify older lessons that should be retired via `supersedes: ["les_..."]`.
+
+4. **Distill or dismiss every processed event:**
+   - **Save via `sophie_learn`** *only* durable, zero-hop engineering guidance: subtle invariants, architectural rules, non-obvious pitfalls, or confirmed `dead_end`s.
+     - Include repo-relative `paths` (file paths or globs), `authority`, durable `durable_ref` (PR URL or commit SHA — never ephemeral local thread IDs), and `consume_event_ids` for all events synthesized into the lesson.
+     - Use `scope: "global"` only for cross-repo rules (e.g., CI/release conventions).
+   - **Dismiss via `sophie_feedback(vote="dismiss", event_ids=[...])`** routine churn, one-off typos, transient debugging chatter, or signals already covered by existing L0 lessons. Dismissed/archived events remain intact in the L2 history log (`sophie_search` / `sophie_sql`).
+   - Use `branch_create` + batched `branch_call` + `branch_diff` + `branch_rm` first if you want to dry-run a large or sensitive retro batch before applying it to main.
+
+5. **Identify codification candidates & report concisely:**
+   - List up to 3 active lessons that could be hardened into permanent tests, scripts, CI checks, or skills (do not edit repo code unless the user asked you to).
+   - End with a short summary: events consumed, lessons created/updated/superseded, events dismissed, remaining pending count, and top codification candidates.
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -49,12 +89,21 @@ pub struct InstructionReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct SkillReport {
+    pub harness: String,
+    pub file_path: String,
+    pub state: HarnessState,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct InitOptions {
     pub listen: String,
     pub watch_dirs: Vec<PathBuf>,
     pub install_service: bool,
     pub configure_mcp: bool,
     pub configure_instructions: bool,
+    pub configure_skills: bool,
     pub dry_run: bool,
 }
 
@@ -66,6 +115,7 @@ pub struct InitReport {
     pub service: Option<ServiceActionReport>,
     pub harnesses: Vec<HarnessReport>,
     pub instructions: Vec<InstructionReport>,
+    pub skills: Vec<SkillReport>,
     pub watched_added: Vec<String>,
     pub harvested_repos: usize,
 }
@@ -78,6 +128,20 @@ pub fn inspect_harnesses(home: &Path) -> Vec<HarnessReport> {
             if r.state == HarnessState::WouldConfigure {
                 r.state = HarnessState::InstalledUnconfigured;
                 r.detail = "installed, sophie MCP not yet registered (run `sophie init`)".to_string();
+            }
+            r
+        })
+        .collect()
+}
+
+/// Inspects `/sophie-retro` skill installation across all supported local harnesses without modifying files.
+pub fn inspect_skills(home: &Path) -> Vec<SkillReport> {
+    configure_skills_impl(home, true, true)
+        .into_iter()
+        .map(|mut r| {
+            if r.state == HarnessState::WouldConfigure {
+                r.state = HarnessState::InstalledUnconfigured;
+                r.detail = "installed, sophie-retro skill not yet added (run `sophie init`)".to_string();
             }
             r
         })
@@ -119,6 +183,12 @@ pub async fn run_init(
 
     let instructions = if opts.configure_instructions {
         configure_instructions_impl(&home, opts.dry_run, true)
+    } else {
+        Vec::new()
+    };
+
+    let skills = if opts.configure_skills {
+        configure_skills_impl(&home, opts.dry_run, true)
     } else {
         Vec::new()
     };
@@ -182,6 +252,7 @@ pub async fn run_init(
         service: service_report,
         harnesses,
         instructions,
+        skills,
         watched_added,
         harvested_repos,
     })
@@ -671,6 +742,118 @@ fn configure_instructions_impl(
         .collect()
 }
 
+/// Installs the `/sophie-retro` skill (`SKILL.md`) for installed harnesses under `home`
+/// that do not already have it. Strictly additive: never overwrites existing skill files.
+pub fn configure_skills_in_home(home: &Path, dry_run: bool) -> Vec<SkillReport> {
+    configure_skills_impl(home, dry_run, false)
+}
+
+fn configure_skills_impl(
+    home: &Path,
+    dry_run: bool,
+    probe_host_path: bool,
+) -> Vec<SkillReport> {
+    let targets = [
+        (
+            "Claude Code",
+            home.join(".claude").is_dir()
+                || home.join(".claude.json").is_file()
+                || has_cli_binary(home, &["claude"], probe_host_path),
+            home.join(".claude/skills")
+                .join(RETRO_SKILL_NAME)
+                .join("SKILL.md"),
+        ),
+        (
+            "Codex",
+            home.join(".codex").is_dir() || has_cli_binary(home, &["codex"], probe_host_path),
+            home.join(".codex/skills")
+                .join(RETRO_SKILL_NAME)
+                .join("SKILL.md"),
+        ),
+        (
+            "OpenCode",
+            home.join(".config/opencode").is_dir()
+                || home.join(".local/share/opencode").is_dir()
+                || has_cli_binary(home, &["opencode"], probe_host_path),
+            home.join(".config/opencode/skills")
+                .join(RETRO_SKILL_NAME)
+                .join("SKILL.md"),
+        ),
+        (
+            "Antigravity",
+            home.join(".gemini/config").is_dir()
+                || home.join(".gemini/antigravity").is_dir()
+                || home.join(".gemini/antigravity-cli").is_dir()
+                || has_cli_binary(home, &["agy", "antigravity"], probe_host_path),
+            home.join(".gemini/config/skills")
+                .join(RETRO_SKILL_NAME)
+                .join("SKILL.md"),
+        ),
+        (
+            "Cursor",
+            home.join(".cursor").is_dir(),
+            home.join(".cursor/skills")
+                .join(RETRO_SKILL_NAME)
+                .join("SKILL.md"),
+        ),
+    ];
+
+    targets
+        .into_iter()
+        .map(|(harness, installed, file_path)| {
+            let path_str = file_path.display().to_string();
+            if !installed {
+                return SkillReport {
+                    harness: harness.to_string(),
+                    file_path: path_str,
+                    state: HarnessState::NotInstalled,
+                    detail: "not installed".to_string(),
+                };
+            }
+            if file_path.is_file() {
+                return SkillReport {
+                    harness: harness.to_string(),
+                    file_path: path_str,
+                    state: HarnessState::AlreadyConfigured,
+                    detail: "already installed (untouched)".to_string(),
+                };
+            }
+            if dry_run {
+                return SkillReport {
+                    harness: harness.to_string(),
+                    file_path: path_str,
+                    state: HarnessState::WouldConfigure,
+                    detail: "[dry-run] would install sophie-retro skill".to_string(),
+                };
+            }
+            if let Some(parent) = file_path.parent()
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                return SkillReport {
+                    harness: harness.to_string(),
+                    file_path: path_str,
+                    state: HarnessState::InstalledUnconfigured,
+                    detail: format!("failed creating skill dir: {e}"),
+                };
+            }
+            if let Err(e) = write_atomic(&file_path, RETRO_SKILL_CONTENT.as_bytes()) {
+                return SkillReport {
+                    harness: harness.to_string(),
+                    file_path: path_str,
+                    state: HarnessState::InstalledUnconfigured,
+                    detail: format!("failed writing skill: {e}"),
+                };
+            }
+            SkillReport {
+                harness: harness.to_string(),
+                file_path: path_str,
+                state: HarnessState::Configured,
+                detail: "installed sophie-retro skill".to_string(),
+            }
+        })
+        .collect()
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension(format!("sophie.tmp.{}", std::process::id()));
     std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
@@ -835,6 +1018,51 @@ mod tests {
         assert_eq!(
             claude_fresh["mcpServers"]["sophie"]["url"],
             "http://127.0.0.1:47291/mcp"
+        );
+
+        // `/sophie-retro` skill installation is strictly additive and idempotent across all harnesses.
+        let custom_cursor_skill = home.join(".cursor/skills/sophie-retro/SKILL.md");
+        std::fs::create_dir_all(custom_cursor_skill.parent().unwrap()).unwrap();
+        std::fs::write(&custom_cursor_skill, "# custom cursor retro skill\n").unwrap();
+
+        let s1 = configure_skills_in_home(&home, false);
+        assert_eq!(
+            s1.iter().find(|s| s.harness == "Claude Code").unwrap().state,
+            HarnessState::Configured
+        );
+        assert_eq!(
+            s1.iter().find(|s| s.harness == "Codex").unwrap().state,
+            HarnessState::Configured
+        );
+        assert_eq!(
+            s1.iter().find(|s| s.harness == "OpenCode").unwrap().state,
+            HarnessState::Configured
+        );
+        assert_eq!(
+            s1.iter().find(|s| s.harness == "Antigravity").unwrap().state,
+            HarnessState::Configured
+        );
+        assert_eq!(
+            s1.iter().find(|s| s.harness == "Cursor").unwrap().state,
+            HarnessState::AlreadyConfigured
+        );
+
+        assert!(home.join(".claude/skills/sophie-retro/SKILL.md").is_file());
+        assert!(home.join(".codex/skills/sophie-retro/SKILL.md").is_file());
+        assert!(home.join(".config/opencode/skills/sophie-retro/SKILL.md").is_file());
+        assert!(
+            home.join(".gemini/config/skills/sophie-retro/SKILL.md")
+                .is_file()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&custom_cursor_skill).unwrap(),
+            "# custom cursor retro skill\n"
+        );
+
+        let s2 = configure_skills_in_home(&home, false);
+        assert!(
+            s2.iter()
+                .all(|s| s.state == HarnessState::AlreadyConfigured)
         );
 
         let _ = std::fs::remove_dir_all(&home);
