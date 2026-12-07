@@ -58,6 +58,8 @@ Run `sophie --help` or `sophie <command> --help` for built-in usage output.
 | `CODEX_SESSIONS_DIR` | `~/.codex/sessions` | Override directory for Codex CLI JSONL rollouts (auto-detected if present). |
 | `ANTIGRAVITY_BRAIN_DIR` | `~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/brain` | Override directory for Antigravity conversation brain transcripts (auto-detected if present). |
 | `OPENCODE_DB` | `~/.local/share/opencode/opencode.db` | Override path to OpenCode's SQLite database (auto-detected if present). |
+| `CURSOR_USER_DIR` | `~/.config/Cursor/User`, `~/Library/Application Support/Cursor/User`, `%APPDATA%/Cursor/User` | Override path to Cursor IDE's `User` storage directory (`workspaceStorage` / `globalStorage/state.vscdb`, auto-detected if present). |
+| `CURSOR_PROJECTS_DIR` | `~/.cursor/projects` | Override directory for Cursor agent JSONL transcripts (auto-detected if present). |
 | `T3_STATE_DB` | `~/.t3/userdata/statev2.sqlite` | Override path to T3 Code's local SQLite state database (auto-detected if present). |
 | `RUST_LOG` | `info` | Log filter used by `sophie serve` (e.g., `RUST_LOG=debug sophie serve`). |
 

@@ -72,6 +72,7 @@ All harvesters are 100% deterministic, zero-LLM, and **watermarked** in the `wat
    - **Codex CLI (`codex.rs`):** `~/.codex/sessions/**/*.jsonl`
    - **Antigravity (`antigravity.rs`):** `~/.gemini/antigravity/brain` and `~/.gemini/antigravity-cli/brain` (`transcript.jsonl`)
    - **OpenCode (`opencode.rs`):** `~/.local/share/opencode/opencode.db` (both legacy `session`/`message`/`part` and v2 `session_v2`/`session_message`/`session_part` schemas)
+   - **Cursor (`cursor.rs`):** Cursor IDE `workspaceStorage`/`globalStorage/state.vscdb` (`composerData` + `bubbleId` + legacy `aichat`) and `~/.cursor/projects/*/agent-transcripts/**/*.jsonl`
    - **T3 Code (`t3.rs`):** `~/.t3/userdata/statev2.sqlite`
    - Shared pipeline strips harness wrapper tags, ignores automated wakeup/system messages, maps multi-folder workspaces cleanly to the target repository, and extracts only repo-relative paths.
    - **Lossless split:** Messages matching steer heuristics enter `status = 'pending'` (`session_steer`); all other substantive messages enter `status = 'archived'` (`session_message`) so they stay out of `pending` while remaining searchable in L2.
@@ -84,7 +85,7 @@ Stored in a single global `rodedb` database (`~/.local/share/sophie/sql`) with o
 
 - **`repos`:** Tracked repositories (`id`, `root_path`, `remote_url`, `updated_at`).
 - **`watched_dirs`:** Persisted repository or parent workspace directories (`path`, `created_at`) managed via `sophie watch` and scanned automatically by background sweeps.
-- **`watermarks`:** Per-source incremental cursors (`git:<repo>`, `gh_pr:<repo>`, `claude:<repo>`, `codex:<repo>`, `antigravity:<repo>`, `opencode:<repo>`, `t3:<repo>`).
+- **`watermarks`:** Per-source incremental cursors (`git:<repo>`, `gh_pr:<repo>`, `claude:<repo>`, `codex:<repo>`, `antigravity:<repo>`, `opencode:<repo>`, `cursor:<repo>`, `t3:<repo>`).
 - **`raw_events`:** Harvested L2 event log with composite index `(repo_id, status, authority, occurred_at DESC)` and `FULLTEXT` BM25 index on `search_text`.
 - **`lessons`:** L0 distilled rules and `dead_end`s with repo/scope indexes, `FULLTEXT` BM25 index on `search_text`, `superseded_by`, `codified_{kind,path,commit}`, `helpful_count`/`harmful_count`, and `recall_count`/`last_recalled_at`.
 

@@ -161,6 +161,18 @@ pub async fn run_doctor(base_url: &str, data_dir: &Path) -> DoctorReport {
             watermarks: *watermark_counts.get("opencode").unwrap_or(&0),
         },
         SessionSourceDiagnostic {
+            name: "Cursor".to_string(),
+            detected: detected_sessions.cursor_user_dir.is_some()
+                || detected_sessions.cursor_projects_dir.is_some(),
+            paths: detected_sessions
+                .cursor_user_dir
+                .iter()
+                .chain(detected_sessions.cursor_projects_dir.iter())
+                .map(|p| p.display().to_string())
+                .collect(),
+            watermarks: *watermark_counts.get("cursor").unwrap_or(&0),
+        },
+        SessionSourceDiagnostic {
             name: "T3 Code".to_string(),
             detected: detected_sessions.t3_db.is_some(),
             paths: detected_sessions

@@ -1,6 +1,7 @@
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod cursor;
 pub mod opencode;
 pub mod t3;
 
@@ -10,7 +11,8 @@ use std::path::{Path, PathBuf};
 use crate::harvest::{SourceHarvest, truncate_chars};
 use crate::types::{RawEventInput, RepoMeta, authority, deterministic_id};
 
-pub const SESSION_SOURCES: &[&str] = &["t3", "claude", "codex", "antigravity", "opencode"];
+pub const SESSION_SOURCES: &[&str] =
+    &["t3", "claude", "codex", "antigravity", "opencode", "cursor"];
 
 /// Auto-detected (or explicitly configured) local session storage locations across supported
 /// coding-agent harnesses. Every field is optional; missing paths are silently skipped.
@@ -21,6 +23,8 @@ pub struct SessionPaths {
     pub codex_sessions_dir: Option<PathBuf>,
     pub antigravity_brain_dirs: Vec<PathBuf>,
     pub opencode_db: Option<PathBuf>,
+    pub cursor_user_dir: Option<PathBuf>,
+    pub cursor_projects_dir: Option<PathBuf>,
 }
 
 impl SessionPaths {
@@ -32,6 +36,8 @@ impl SessionPaths {
             codex_sessions_dir: codex::default_codex_sessions_dir(),
             antigravity_brain_dirs: antigravity::default_antigravity_brain_dirs(),
             opencode_db: opencode::default_opencode_db(),
+            cursor_user_dir: cursor::default_cursor_user_dir(),
+            cursor_projects_dir: cursor::default_cursor_projects_dir(),
         }
     }
 
@@ -111,6 +117,12 @@ pub fn discover_session_project_paths(paths: &SessionPaths) -> Vec<PathBuf> {
     {
         out.extend(found);
     }
+    if paths.cursor_user_dir.is_some() || paths.cursor_projects_dir.is_some() {
+        out.extend(cursor::discover_cursor_project_paths(
+            paths.cursor_user_dir.as_deref(),
+            paths.cursor_projects_dir.as_deref(),
+        ));
+    }
     out
 }
 
@@ -162,6 +174,18 @@ pub fn harvest_all_sessions(
             .map(String::as_str);
         results.push(opencode::harvest_opencode_sessions_from(
             db, repo, wm, limit,
+        )?);
+    }
+    if paths.cursor_user_dir.is_some() || paths.cursor_projects_dir.is_some() {
+        let wm = watermarks
+            .get(&format!("cursor:{}", repo.id))
+            .map(String::as_str);
+        results.push(cursor::harvest_cursor_sessions_from(
+            paths.cursor_user_dir.as_deref(),
+            paths.cursor_projects_dir.as_deref(),
+            repo,
+            wm,
+            limit,
         )?);
     }
 
@@ -267,6 +291,11 @@ pub fn strip_harness_wrappers(raw: &str) -> String {
         "command-args",
         "collaboration_mode",
         "permissions instructions",
+        "attached_files",
+        "open_and_recently_viewed_files",
+        "git_status",
+        "system_info",
+        "timestamp",
     ] {
         let open = format!("<{tag}>");
         let close = format!("</{tag}>");
@@ -286,6 +315,12 @@ pub fn strip_harness_wrappers(raw: &str) -> String {
         && b > a
     {
         s = s[(a + "<USER_REQUEST>".len())..b].to_string();
+    } else if let Some(a) = s.find("<user_query>") {
+        let after = &s[(a + "<user_query>".len())..];
+        s = match after.find("</user_query>") {
+            Some(b) => after[..b].to_string(),
+            None => after.to_string(),
+        };
     }
     s.trim().to_string()
 }
@@ -409,6 +444,12 @@ mod tests {
         assert_eq!(
             strip_harness_wrappers(agy),
             "Always run cargo test before tagging"
+        );
+
+        let cursor = "<timestamp>2026-12-01T12:00:00Z</timestamp>\n<attached_files>foo</attached_files>\n<user_query>\nNever mutate shared state in src/wal.rs\n</user_query>";
+        assert_eq!(
+            strip_harness_wrappers(cursor),
+            "Never mutate shared state in src/wal.rs"
         );
     }
 
@@ -618,6 +659,8 @@ mod tests {
             codex_sessions_dir: Some(base.join("codex_sessions")),
             antigravity_brain_dirs: vec![agy_brain],
             opencode_db: Some(oc_db),
+            cursor_user_dir: None,
+            cursor_projects_dir: None,
         };
 
         // Project discovery should find `repo_root` across all 4 adapters.
